@@ -29,7 +29,7 @@ _BOUND_COMMENT = (
     "# Bound from a CI/test-server build of the source_revision below.\n"
     "# Rebind only through scripts/bind_image.py with the pushed digest.\n"
 )
-_IMAGE_HEADER_RE = re.compile(r"(?m)^\[image\][ \t]*(?:#.*)?$")
+_IMAGE_HEADER_RE = re.compile(r"(?m)^\[image\][ \t]*(?:#[^\r\n]*)?\r?$")
 _NEXT_TABLE_RE = re.compile(r"(?m)^[ \t]*\[")
 _REFERENCE_LINE_RE = re.compile(r'(?m)^reference = "[^"]*"$')
 _REVISION_LINE_RE = re.compile(r'(?m)^source_revision = "[^"]*"$')
@@ -70,10 +70,16 @@ def bind_descriptor(text: str, *, reference: str, source_revision: str) -> str:
     following = _NEXT_TABLE_RE.search(text, start)
     end = following.start() if following else len(text)
     section = text[start:end]
+    # The line patterns are LF-only; refuse CRLF in [image] explicitly.
+    if "\r" in text[headers[0].start():end]:
+        raise ImageBindingError("the [image] table must use LF line endings")
 
-    bound, n_ref = _REFERENCE_LINE_RE.subn(f'reference = "{reference}"', section)
+    # Callable replacements: backslashes in the inputs are never expanded.
+    bound, n_ref = _REFERENCE_LINE_RE.subn(
+        lambda _: f'reference = "{reference}"', section
+    )
     bound, n_rev = _REVISION_LINE_RE.subn(
-        f'source_revision = "{source_revision}"', bound
+        lambda _: f'source_revision = "{source_revision}"', bound
     )
     if n_ref != 1 or n_rev != 1:
         raise ImageBindingError("descriptor must contain exactly one image binding pair")
@@ -120,7 +126,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        text = args.descriptor.read_text(encoding="utf-8")
+        text = args.descriptor.read_bytes().decode("utf-8")
         bound = bind_descriptor(
             text, reference=args.image, source_revision=args.source_revision
         )
@@ -129,7 +135,7 @@ def main() -> int:
         return 2
 
     temporary = args.descriptor.with_suffix(".toml.tmp")
-    temporary.write_text(bound, encoding="utf-8")
+    temporary.write_bytes(bound.encode("utf-8"))
     temporary.replace(args.descriptor)
     print(f"bound {args.image} at {args.source_revision}")
     return 0

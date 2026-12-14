@@ -330,3 +330,92 @@ def test_main_binds_and_leaves_no_tmp_file(
         "source_revision": REVISION,
     }
     assert sorted(path.name for path in tmp_path.iterdir()) == ["product.toml"]
+
+
+def test_sentinel_inside_image_string_value_is_rejected() -> None:
+    """Kills mutant M3 (dropping the `parsed != after` check). Falsifies: the
+    sentinel text inside a multiline string value in [image] being rewritten
+    to the bound comment, changing a string value."""
+    text = f'[image]\n{IMAGE_PAIR}note = """\n{SENTINEL}"""\n'
+    with pytest.raises(ImageBindingError, match="values outside"):
+        _bind(text)
+
+
+def test_two_sentinel_comments_in_image_are_rejected() -> None:
+    """Kills mutant M5 (dropping the sentinel-count refusal). Falsifies: two
+    sentinel comments in [image] both being rewritten and the bind accepted."""
+    text = f"[image]\n{SENTINEL}{SENTINEL}{IMAGE_PAIR}"
+    with pytest.raises(ImageBindingError, match="at most once"):
+        _bind(text)
+
+
+# No test for mutant M4 (dropping `_unedited`): the only edits are the two
+# pair lines and the sentinel comment, and `_unedited` strips exactly those
+# from both sides, so no input reaches it independently of the earlier checks.
+
+
+def test_backslashes_in_reference_are_not_expanded() -> None:
+    """Falsifies: a string subn template expanding backslash sequences from
+    the reference. The repository is shared with the descriptor and written
+    raw, so the bind is refused (the TOML value would differ). Only a
+    callable replacement reaches that ImageBindingError; a template turns
+    `\\g<0>` into an invalid TOML escape and raises TOMLDecodeError."""
+    repo = "registry.example.invalid/app\\\\g<0>"  # two literal backslashes
+    text = f'[image]\nreference = "{repo.replace(chr(92), chr(92) * 2)}@sha256:{"0" * 64}"\nsource_revision = "{"0" * 40}"\n'
+    assert tomllib.loads(text)["image"]["reference"].startswith(repo)
+    with pytest.raises(ImageBindingError, match="requested values"):
+        _bind(text, reference=f"{repo}@sha256:{DIGEST}")
+
+
+def _run_main(monkeypatch: pytest.MonkeyPatch, descriptor: Path) -> int:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bind_image.py",
+            "--image",
+            NEW_REF,
+            "--source-revision",
+            REVISION,
+            "--descriptor",
+            str(descriptor),
+        ],
+    )
+    return bind_image.main()
+
+
+def test_main_refuses_crlf_descriptor_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Falsifies: a CRLF descriptor being silently converted to LF with exit
+    0. CRLF in [image] is refused explicitly (the line regexes are LF-only)."""
+    original = f"[image]\n{SENTINEL}{IMAGE_PAIR}".replace("\n", "\r\n").encode()
+    descriptor = tmp_path / "product.toml"
+    descriptor.write_bytes(original)
+    assert _run_main(monkeypatch, descriptor) == 2
+    assert descriptor.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["product.toml"]
+
+
+def test_crlf_image_table_is_rejected_with_its_own_message() -> None:
+    """Falsifies: CRLF in [image] being refused only by accident (a generic
+    header or pair-count error) instead of the explicit line-ending check."""
+    text = f"[image]\n{SENTINEL}{IMAGE_PAIR}".replace("\n", "\r\n")
+    with pytest.raises(ImageBindingError, match="must use LF line endings"):
+        _bind(text)
+
+
+def test_main_preserves_crlf_bytes_outside_the_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Falsifies: main() translating newlines (universal-newline read/write)
+    in text outside the edited [image] lines."""
+    prefix = "[backup]\r\nkeep = 1\r\n"
+    descriptor = tmp_path / "product.toml"
+    descriptor.write_bytes((prefix + f"[image]\n{SENTINEL}{IMAGE_PAIR}").encode())
+    assert _run_main(monkeypatch, descriptor) == 0
+    expected = (
+        prefix
+        + f'[image]\n{BOUND}reference = "{NEW_REF}"\nsource_revision = "{REVISION}"\n'
+    )
+    assert descriptor.read_bytes() == expected.encode()
