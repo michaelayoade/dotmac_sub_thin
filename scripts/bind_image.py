@@ -2,7 +2,7 @@
 
 Accepts only the descriptor's existing repository, a non-zero sha256
 digest, and a 40-hex source revision. Changes the two provenance lines
-(and their sentinel comment) and nothing else.
+(and their sentinel comment) inside the [image] table and nothing else.
 
 Usage:
     python scripts/bind_image.py \
@@ -29,6 +29,10 @@ _BOUND_COMMENT = (
     "# Bound from a CI/test-server build of the source_revision below.\n"
     "# Rebind only through scripts/bind_image.py with the pushed digest.\n"
 )
+_IMAGE_HEADER_RE = re.compile(r"(?m)^\[image\][ \t]*(?:#.*)?$")
+_NEXT_TABLE_RE = re.compile(r"(?m)^[ \t]*\[")
+_REFERENCE_LINE_RE = re.compile(r'(?m)^reference = "[^"]*"$')
+_REVISION_LINE_RE = re.compile(r'(?m)^source_revision = "[^"]*"$')
 
 
 class ImageBindingError(ValueError):
@@ -44,24 +48,64 @@ def bind_descriptor(text: str, *, reference: str, source_revision: str) -> str:
     if _REVISION_RE.fullmatch(source_revision) is None or set(source_revision) == {"0"}:
         raise ImageBindingError("source revision must be a non-zero 40-hex revision")
 
-    current = tomllib.loads(text)["image"]["reference"]
-    current_match = _REFERENCE_RE.fullmatch(str(current))
+    parsed = tomllib.loads(text)
+    image = parsed.get("image")
+    if not isinstance(image, dict):
+        raise ImageBindingError("descriptor [image] is missing or not a table")
+    current = image.get("reference")
+    current_revision = image.get("source_revision")
+    if not isinstance(current, str) or not isinstance(current_revision, str):
+        raise ImageBindingError(
+            "[image] reference and source_revision must both be strings"
+        )
+    current_match = _REFERENCE_RE.fullmatch(current)
     if current_match is None or current_match.group("repo") != match.group("repo"):
         raise ImageBindingError("image repository differs from the descriptor repository")
 
-    bound, n_ref = re.subn(
-        r'(?m)^reference = "[^"]*"$',
-        f'reference = "{reference}"',
-        text,
-    )
-    bound, n_rev = re.subn(
-        r'(?m)^source_revision = "[^"]*"$',
-        f'source_revision = "{source_revision}"',
-        bound,
+    # Edit only inside the one literal [image] table (header to next table).
+    headers = list(_IMAGE_HEADER_RE.finditer(text))
+    if len(headers) != 1:
+        raise ImageBindingError("descriptor must contain exactly one [image] header")
+    start = headers[0].end()
+    following = _NEXT_TABLE_RE.search(text, start)
+    end = following.start() if following else len(text)
+    section = text[start:end]
+
+    bound, n_ref = _REFERENCE_LINE_RE.subn(f'reference = "{reference}"', section)
+    bound, n_rev = _REVISION_LINE_RE.subn(
+        f'source_revision = "{source_revision}"', bound
     )
     if n_ref != 1 or n_rev != 1:
         raise ImageBindingError("descriptor must contain exactly one image binding pair")
-    return bound.replace(_SENTINEL_COMMENT, _BOUND_COMMENT)
+    if bound.count(_SENTINEL_COMMENT) > 1:
+        raise ImageBindingError("descriptor must contain the sentinel comment at most once")
+    bound = bound.replace(_SENTINEL_COMMENT, _BOUND_COMMENT)
+    result = text[:start] + bound + text[end:]
+
+    # Fail-closed post-condition: only the two image values changed.
+    after = tomllib.loads(result)
+    after_image = after.get("image")
+    if (
+        not isinstance(after_image, dict)
+        or after_image.get("reference") != reference
+        or after_image.get("source_revision") != source_revision
+    ):
+        raise ImageBindingError("bound descriptor does not carry the requested values")
+    for doc in (parsed, after):
+        doc["image"].pop("reference")
+        doc["image"].pop("source_revision")
+    if parsed != after:
+        raise ImageBindingError("binding would change values outside the image pair")
+    if _unedited(section) != _unedited(bound):
+        raise ImageBindingError("binding would change text outside the image pair")
+    return result
+
+
+def _unedited(section: str) -> str:
+    """Section text without the lines and comments the binder may rewrite."""
+    section = section.replace(_SENTINEL_COMMENT, "").replace(_BOUND_COMMENT, "")
+    section = _REFERENCE_LINE_RE.sub("", section)
+    return _REVISION_LINE_RE.sub("", section)
 
 
 def main() -> int:
