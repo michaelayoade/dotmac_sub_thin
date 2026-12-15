@@ -205,8 +205,10 @@ _LIMITATIONS = (
     "No table retirement, operational switch or deployment authorization is produced.",
     "Multi-homed (dual-BNG) access for one active assignment is not supported by this evidence check; such an extract blocks.",
     "Subscriber ownership uses supplied explicit mappings; subscriber existence is not independently verified.",
-    "More than one active assignment per subscription and family (secondaries) is legal in Starter and is not flagged; only a second active primary IPv4 is.",
+    "Several active assignments per subscription and family (secondaries) are legal in Starter and not flagged; only a second active primary IPv4, or several active IPv4 with no primary, is.",
     "Routed prefixes, gateways, address-derived assigned state and pool/site existence are not carried; those IPAM audit checks are not reproduced.",
+    "Only database constraints and queries.audit_consistency are re-checked. Command-only rules (pool/block family, block overlap, delegation prefix length, device reservations, release timestamps on active/released rows) are not, because imported rows bypass commands.",
+    "Pool site_ref versus the serving NAS site (ff.md 14b selection rule) is not enforced here; network access coverage is per subscription, as uq_netaccess_projection_subject.",
 )
 
 
@@ -219,6 +221,13 @@ def _fresh(value: datetime, as_of: datetime, maximum_age: timedelta) -> bool:
 
 
 _TIMESTAMPS = ("released_at", "reserved_until")
+
+
+def _bare(value: object) -> str:
+    """Strip whitespace and a stored /32 or /128 host suffix (_common.bare)."""
+    text = str(value or "").strip()
+    host, sep, length = text.partition("/")
+    return host if sep and length in ("32", "128") else text
 
 
 def _instant(value: object) -> datetime | None:
@@ -244,8 +253,8 @@ def _facts(row: object) -> dict[str, object]:
         if name in result:
             try:  # Starter stores pool cidrs normalised (strict=False).
                 value = result[name]
-                result[name] = str(ip_network(value, strict=False) if name == "cidr"
-                                   else ip_address(value))
+                result[name] = str(ip_network(value.strip(), strict=False) if name == "cidr"
+                                   else ip_address(_bare(value)))
             except ValueError:
                 pass  # Validation adds the blocker without exposing the value.
     return result
@@ -335,7 +344,7 @@ def _validate(side, extract, index, findings):
 
     def network(cidr):
         try:  # strict=False: create_pool/add_block normalise host bits.
-            return ip_network(cidr, strict=False)
+            return ip_network(cidr.strip(), strict=False)
         except ValueError:
             return None
 
@@ -352,11 +361,6 @@ def _validate(side, extract, index, findings):
         if net is None:
             fail("pools", ref, "invalid_prefix")
             continue
-        if pool.ip_version in _FAMILIES and pool.ip_version != f"ipv{net.version}":
-            fail("pools", ref, "family_mismatch")
-        length = pool.delegation_prefix_length
-        if length is not None and not net.prefixlen <= length <= net.max_prefixlen:
-            fail("pools", ref, "invalid_delegation_prefix_length")
         pool_networks[ref] = net
     # Starter forbids overlap between ACTIVE pools of one family, tenant-wide
     # (pools.py:108-118); it has no routing domain, so none is modelled here.
@@ -369,23 +373,13 @@ def _validate(side, extract, index, findings):
                 fail("pools", other_ref, "overlapping_pool")
     block_networks = {}
     for ref, block in index["blocks"].items():
-        pool = pools.get(block.pool_ref)
-        if pool is None:
+        if block.pool_ref not in pools:
             fail("blocks", ref, "missing_pool")
         net = network(block.cidr)
         if net is None:
             fail("blocks", ref, "invalid_prefix")
             continue
-        if pool is not None and pool.ip_version != f"ipv{net.version}":
-            fail("blocks", ref, "family_mismatch")
         block_networks[ref] = net
-    # Active blocks of one version must not overlap, tenant-wide (pools.py:204-211).
-    live = [(ref, net) for ref, net in block_networks.items() if index["blocks"][ref].is_active]
-    for i, (ref, net) in enumerate(live):
-        for other_ref, other in live[i + 1:]:
-            if net.version == other.version and net.overlaps(other):
-                fail("blocks", ref, "block_overlap")
-                fail("blocks", other_ref, "block_overlap")
 
     def contains(pool_ref, value):
         # Active blocks first; the pool cidr only when it defines none
@@ -398,20 +392,15 @@ def _validate(side, extract, index, findings):
     for kind, family in (("ipv4_addresses", "ipv4"), ("ipv6_addresses", "ipv6")):
         seen = set()  # uq_ipv4_addresses_address / uq_ipv6_addresses_address
         for ref, address in index[kind].items():
-            pool = pools.get(address.pool_ref) if address.pool_ref is not None else None
-            if address.pool_ref is not None and pool is None:
+            if address.pool_ref is not None and address.pool_ref not in pools:
                 fail(kind, ref, "missing_pool")
-            elif pool is not None and pool.ip_version in _FAMILIES and pool.ip_version != family:
-                fail(kind, ref, "family_mismatch")
             if address.reserved_until is not None and _instant(address.reserved_until) is None:
                 fail(kind, ref, "invalid_timestamp", "reserved_until")
             if family == "ipv4":
                 if address.allocation_type not in _ALLOCATION_TYPES:
                     fail(kind, ref, "invalid_allocation_type")  # ck_ipv4_addresses_allocation_type
-                elif address.allocation_type == "device" and address.device_ref is None:
-                    fail(kind, ref, "missing_device_ref")  # ReserveAddress device kind (pools.py:294)
             try:
-                value = ip_address(address.address)
+                value = ip_address(_bare(address.address))
             except ValueError:
                 fail(kind, ref, "invalid_address")
                 continue
@@ -424,6 +413,7 @@ def _validate(side, extract, index, findings):
             seen.add(str(value))
     active = {"ipv4": Counter(), "ipv6": Counter()}
     primaries = Counter()
+    served = Counter()  # active IPv4 rows per subscription (queries.py:273-277)
     for ref, assignment in index["assignments"].items():
         v4, v6 = assignment.ipv4_address_ref, assignment.ipv6_address_ref
         if assignment.is_active:
@@ -432,8 +422,10 @@ def _validate(side, extract, index, findings):
             if v6 is not None:
                 active["ipv6"][v6] += 1
             # uq_ip_assignments_primary_ipv4_active (_PRIMARY_WHERE)
-            if assignment.is_primary and v4 is not None and (assignment.subscription_ref or "").strip():
-                primaries[assignment.subscription_ref] += 1
+            if v4 is not None and (assignment.subscription_ref or "").strip():
+                served[assignment.subscription_ref] += 1
+                if assignment.is_primary:
+                    primaries[assignment.subscription_ref] += 1
     for ref, assignment in index["assignments"].items():
         v4, v6 = assignment.ipv4_address_ref, assignment.ipv6_address_ref
         if assignment.ip_version not in _FAMILIES:
@@ -449,27 +441,85 @@ def _validate(side, extract, index, findings):
         if assignment.is_active:
             if not (assignment.subscription_ref or "").strip():
                 fail("assignments", ref, "active_unbound_assignment")  # queries.py:226-236
-            if assignment.released_at is not None:
-                fail("assignments", ref, "active_with_release_timestamp")
             if v4_row is not None:  # audit_consistency covers IPv4 only (queries.py:238-258)
                 pool = pools.get(v4_row.pool_ref) if v4_row.pool_ref is not None else None
                 try:
-                    value = ip_address(v4_row.address)
+                    value = ip_address(_bare(v4_row.address))
                 except ValueError:
                     value = None
                 if pool is None or value is None or not contains(v4_row.pool_ref, value):
                     fail("assignments", ref, "assignment_address_unpooled")
                 if v4_row.is_reserved or v4_row.device_ref is not None:
                     fail("assignments", ref, "assignment_on_reserved_address")
-            if primaries[assignment.subscription_ref] > 1 and assignment.is_primary and v4 is not None:
+            sub = assignment.subscription_ref
+            if v4 is not None and primaries[sub] > 1 and assignment.is_primary:
                 fail("assignments", ref, "duplicate_active_primary")
-        elif not assignment.released_at:
-            fail("assignments", ref, "missing_release_timestamp")
+            if v4 is not None and served[sub] > 1 and not primaries[sub]:
+                fail("assignments", ref, "primary_ambiguous")  # queries.py:273-277
     for kind, family in (("ipv4_addresses", "ipv4"), ("ipv6_addresses", "ipv6")):
         for ref in index[kind]:
             if active[family][ref] > 1:
                 fail(kind, ref, "duplicate_active_assignment")  # uq_ip_assignments_*_active
     _relationships(side, extract, index, findings)
+
+
+def _relationships(side, extract, index, findings):
+    def fail(kind, ref, code):
+        findings.append(Finding(side, kind, ref, code))
+
+    if not extract.relationships_supported:
+        if extract.sites or extract.nas or extract.service_links:
+            fail("relationships", "", "relationship_evidence_not_declared")
+        return
+    site_codes = Counter(site.code.strip() for site in index["sites"].values() if site.code.strip())
+    for ref, site in index["sites"].items():
+        if not site.code.strip():
+            fail("sites", ref, "missing_site_identity")
+        elif site_codes[site.code.strip()] > 1:
+            fail("sites", ref, "duplicate_site_code")
+    for ref, nas in index["nas"].items():
+        if nas.site_ref not in index["sites"]:
+            fail("nas", ref, "missing_site")
+        if not all(value.strip() for value in (
+            nas.node_ref, nas.access_server_ref, nas.capability_code, nas.source_ref
+        )):
+            fail("nas", ref, "missing_access_identity")
+    access = {}  # subscription -> distinct nas_ref (uq_netaccess_projection_subject)
+    relationships = set()
+    for ref, link in index["service_links"].items():
+        assignment = index["assignments"].get(link.assignment_ref)
+        address = None
+        if assignment is not None:
+            address = (index["ipv4_addresses"].get(assignment.ipv4_address_ref)
+                       or index["ipv6_addresses"].get(assignment.ipv6_address_ref))
+        nas = index["nas"].get(link.nas_ref)
+        if assignment is None:
+            fail("service_links", ref, "missing_assignment")
+        else:
+            if assignment.subscription_ref != link.subscription_ref:
+                fail("service_links", ref, "subscription_mismatch")
+            access.setdefault(assignment.subscription_ref, set()).add(link.nas_ref)
+        if not link.subscriber_ref.strip():
+            fail("service_links", ref, "missing_subscriber")
+        if address is None or address.pool_ref != link.pool_ref:
+            fail("service_links", ref, "pool_mismatch")
+        if nas is None or nas.site_ref != link.site_ref:
+            fail("service_links", ref, "nas_site_mismatch")
+        if link.site_ref not in index["sites"]:
+            fail("service_links", ref, "missing_site")
+        identity = (link.assignment_ref, link.nas_ref, link.pool_ref)
+        if identity in relationships:
+            fail("service_links", ref, "duplicate_relationship")
+        relationships.add(identity)
+    # Coverage is per active subscription, not per assignment: secondaries and
+    # IPv6 rows of one service share its single access projection.
+    subscriptions = {a.subscription_ref for a in index["assignments"].values()
+                     if a.is_active and (a.subscription_ref or "").strip()}
+    for sub in sorted(subscriptions):
+        if sub not in access:
+            fail("subscriptions", sub, "missing_access_relationship")
+        elif len(access[sub]) > 1:
+            fail("subscriptions", sub, "multiple_access_relationships")
 
 
 def _retirement(evidence, as_of, maximum_age, findings):

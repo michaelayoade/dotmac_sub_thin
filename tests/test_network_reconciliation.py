@@ -134,22 +134,21 @@ def test_order_and_equivalent_ipv6_spelling_do_not_create_false_drift():
 
 
 @pytest.mark.parametrize("kind,changes,code", [
-    ("pools", {"ip_version": "ipv6"}, "family_mismatch"),
     ("pools", {"ip_version": "ipv5"}, "invalid_version"),
     ("pools", {"cidr": "not-a-prefix"}, "invalid_prefix"),
     ("pools", {"purpose": "bogus"}, "invalid_purpose"),
-    ("pools", {"delegation_prefix_length": 24}, "invalid_delegation_prefix_length"),
     ("pools", {"site_ref": None}, "customer_pool_missing_site"),
     ("pools", {"site_ref": " "}, "customer_pool_missing_site"),
     ("blocks", {"pool_ref": "missing"}, "missing_pool"),
-    ("blocks", {"cidr": "2001:db8::/32"}, "family_mismatch"),
     ("blocks", {"cidr": "not-a-prefix"}, "invalid_prefix"),
     ("ipv4_addresses", {"address": "2001:db8::1"}, "family_mismatch"),
     ("ipv4_addresses", {"address": "192.0.2.200"}, "assignment_address_unpooled"),
     ("ipv4_addresses", {"address": "invalid"}, "invalid_address"),
+    ("ipv4_addresses", {"address": "192.0.2.200/32"}, "assignment_address_unpooled"),
+    ("ipv4_addresses", {"address": "192.0.2.10/31"}, "invalid_address"),
     ("ipv4_addresses", {"pool_ref": "missing"}, "missing_pool"),
     ("ipv4_addresses", {"pool_ref": None}, "assignment_address_unpooled"),
-    ("ipv4_addresses", {"pool_ref": "pool-v6"}, "family_mismatch"),
+    ("ipv4_addresses", {"pool_ref": "pool-v6"}, "assignment_address_unpooled"),
     ("ipv4_addresses", {"allocation_type": "bogus"}, "invalid_allocation_type"),
     ("ipv4_addresses", {"is_reserved": True}, "assignment_on_reserved_address"),
     ("ipv4_addresses", {"device_ref": "synthetic-device"}, "assignment_on_reserved_address"),
@@ -157,7 +156,6 @@ def test_order_and_equivalent_ipv6_spelling_do_not_create_false_drift():
     ("assignments", {"ipv4_address_ref": "missing"}, "missing_address"),
     ("assignments", {"subscription_ref": ""}, "active_unbound_assignment"),
     ("assignments", {"subscription_ref": None}, "active_unbound_assignment"),
-    ("assignments", {"released_at": STAMP}, "active_with_release_timestamp"),
     ("assignments", {"ip_version": "ipv6"}, "version_address_mismatch"),
     ("assignments", {"ipv6_address_ref": "address-v6"}, "version_address_mismatch"),
     ("assignments", {"ip_version": "other"}, "invalid_version"),
@@ -176,15 +174,15 @@ def test_matching_invalid_snapshots_are_not_a_pass(kind, changes, code):
 
 def test_duplicate_identity_and_duplicate_active_assignment_are_visible():
     duplicate = replace(SOURCE, ipv4_addresses=SOURCE.ipv4_addresses + (SOURCE.ipv4_addresses[0],))
-    assert "duplicate_identity" in codes(compare(duplicate))
+    matching_defect(duplicate, "duplicate_identity")
     extra = replace(SOURCE.assignments[0], ref="second-active-assignment", is_primary=False)
     target = replace(SOURCE, assignments=SOURCE.assignments + (extra,))
-    assert "duplicate_active_assignment" in codes(compare(target))
-    assert "duplicate_active_primary" not in codes(compare(target))
+    matching_defect(target, "duplicate_active_assignment")
+    assert "duplicate_active_primary" not in codes(compare(target, source=target))
     v6 = Assignment("assignment-v6", TENANT, "ipv6", True, False, "service-1", "subscriber-1",
                     ipv6_address_ref="address-v6")
     twice = replace(SOURCE, assignments=SOURCE.assignments + (v6, replace(v6, ref="assignment-v6-2")))
-    assert "duplicate_active_assignment" in codes(compare(twice))
+    matching_defect(twice, "duplicate_active_assignment")
 
 
 def test_duplicate_actual_address_in_one_family_table_is_blocked():
@@ -201,14 +199,14 @@ def test_duplicate_actual_address_in_one_family_table_is_blocked():
 def test_pool_overlap_and_cross_tenant_parent_are_not_resolved_by_matching_labels():
     pool = replace(SOURCE.pools[0], ref="overlapping-pool")
     target = replace(SOURCE, pools=SOURCE.pools + (pool,))
-    assert "overlapping_pool" in codes(compare(target))
+    matching_defect(target, "overlapping_pool")
     foreign = changed("pools", tenant_id="other-tenant")
     assert {"tenant_mismatch", "missing_pool"} <= codes(compare(foreign))
 
 
 def test_missing_assignment_and_missing_access_link_are_detected():
-    assert "missing_assignment" in codes(compare(replace(SOURCE, assignments=())))
-    assert "missing_access_relationship" in codes(compare(replace(SOURCE, service_links=())))
+    matching_defect(replace(SOURCE, assignments=()), "missing_assignment")
+    matching_defect(replace(SOURCE, service_links=()), "missing_access_relationship")
 
 
 def test_w1_does_not_claim_w2_relationship_evidence():
@@ -285,48 +283,57 @@ def test_pool_overlap_is_per_family_among_active_pools_only():
     assert "overlapping_pool" not in codes(compare(apart, source=apart))
 
 
-def test_active_block_overlap_and_pool_containment_follow_active_blocks():
+def test_pool_containment_follows_active_blocks():
     block = Block("block-other", TENANT, "pool-v4", "192.0.2.0/26", True)
-    matching_defect(replace(SOURCE, blocks=SOURCE.blocks + (block,)), "block_overlap")
-    dormant = replace(SOURCE, blocks=SOURCE.blocks + (replace(block, is_active=False),))
-    assert compare(dormant, source=dormant).findings == ()
+    # Command-only rule: overlapping active blocks are not re-checked on extracts.
+    both = replace(SOURCE, blocks=SOURCE.blocks + (block,))
+    assert compare(both, source=both).findings == ()
     # With an active block, only the block defines the pool: the assigned address leaves it.
     narrow = replace(SOURCE, blocks=(replace(SOURCE.blocks[0], cidr="192.0.2.64/26"),))
     matching_defect(narrow, "assignment_address_unpooled")
     # With no active block the pool cidr applies.
     retired = replace(SOURCE, blocks=(replace(SOURCE.blocks[0], cidr="192.0.2.64/26", is_active=False),))
     assert compare(retired, source=retired).findings == ()
+    # Whitespace is stripped before parsing (pools.py:58).
+    padded = replace(SOURCE, blocks=(replace(SOURCE.blocks[0], cidr=" 192.0.2.0/25 "),))
+    assert compare(padded, source=padded).findings == ()
 
 
-def test_active_assignment_with_two_access_links_is_blocked():
+def test_subscription_with_links_to_two_distinct_nas_is_blocked():
     nas = replace(SOURCE.nas[0], ref="nas-2", access_server_ref="access-server-2")
     link = replace(SOURCE.service_links[0], ref="link-2", nas_ref="nas-2",
                    subscriber_ref="subscriber-2")
     two = replace(SOURCE, nas=SOURCE.nas + (nas,), service_links=SOURCE.service_links + (link,))
     matching_defect(two, "multiple_access_relationships")
+    # Negative control: a second link to the SAME nas_ref is one projection subject.
+    same = replace(SOURCE, service_links=SOURCE.service_links + (
+        replace(SOURCE.service_links[0], ref="link-3"),))
+    assert "multiple_access_relationships" not in codes(compare(same, source=same))
 
 
 SECONDARY = (
     IPv4Address("address-v4-secondary", TENANT, "192.0.2.11", "pool-v4"),
     Assignment("assignment-secondary", TENANT, "ipv4", True, False, "service-1",
                "subscriber-1", "address-v4-secondary"),
-    ServiceLink("link-secondary", TENANT, "assignment-secondary", "pool-v4", "nas-1",
-                "site-1", "service-1", "subscriber-1"),
 )
 
 
 def with_secondary(**changes):
-    address, assignment, link = SECONDARY
+    address, assignment = SECONDARY
     return replace(SOURCE, ipv4_addresses=SOURCE.ipv4_addresses + (address,),
-                   assignments=SOURCE.assignments + (replace(assignment, **changes),),
-                   service_links=SOURCE.service_links + (link,))
+                   assignments=SOURCE.assignments + (replace(assignment, **changes),))
 
 
 def test_primary_plus_secondary_ipv4_for_one_subscription_is_legal():
-    # AssignAddress legitimately creates secondaries (allocator.py:714-747).
+    # AssignAddress legitimately creates secondaries (allocator.py:714-747); the
+    # subscription needs ONE access link, not one per assignment.
     legal = with_secondary()
     assert compare(legal, source=legal).findings == ()
     assert any("secondaries" in item for item in compare().limitations)
+    v6 = Assignment("assignment-v6", TENANT, "ipv6", True, False, "service-1", "subscriber-1",
+                    ipv6_address_ref="address-v6")
+    full = replace(legal, assignments=legal.assignments + (v6,))
+    assert compare(full, source=full).findings == ()
 
 
 def test_two_active_primaries_for_one_subscription_are_blocked():
@@ -335,13 +342,25 @@ def test_two_active_primaries_for_one_subscription_are_blocked():
     report = compare(both, source=both)
     flagged = {f.ref for f in report.findings if f.code == "duplicate_active_primary"}
     assert flagged == {"assignment-1", "assignment-secondary"}
-    # Negative controls: another subscription and a released primary.
+    # Negative controls: another subscription (with its own link) and a released primary.
     other = with_secondary(is_primary=True, subscription_ref="service-2")
-    link = replace(other.service_links[-1], subscription_ref="service-2")
-    other = replace(other, service_links=other.service_links[:-1] + (link,))
+    link = replace(other.service_links[0], ref="link-2", assignment_ref="assignment-secondary",
+                   subscription_ref="service-2")
+    other = replace(other, service_links=other.service_links + (link,))
     assert compare(other, source=other).findings == ()
     history = changed("assignments", 1, is_primary=True)
     assert compare(history, source=history).findings == ()
+
+
+def test_several_active_ipv4_without_a_primary_are_ambiguous():
+    # Mirrors audit_consistency primary_ambiguous (queries.py:273-277).
+    sec = with_secondary()
+    both = replace(sec, assignments=(replace(sec.assignments[0], is_primary=False),) + sec.assignments[1:])
+    matching_defect(both, "primary_ambiguous")
+    # Negative controls: a sole non-primary active IPv4 is served, as is primary + secondary.
+    sole = changed("assignments", 0, is_primary=False)
+    assert compare(sole, source=sole).findings == ()
+    assert "primary_ambiguous" not in codes(compare(sec, source=sec))
 
 
 def test_customer_pool_without_site_is_blocked_other_purposes_need_none():
@@ -351,15 +370,13 @@ def test_customer_pool_without_site_is_blocked_other_purposes_need_none():
     assert compare(unsited, source=unsited).findings == ()
 
 
-@pytest.mark.parametrize("changes,code", [
-    ({"allocation_type": "device", "device_ref": None}, "missing_device_ref"),
-    ({"allocation_type": "bogus"}, "invalid_allocation_type"),
-])
-def test_reservation_rules_are_only_the_released_ones(changes, code):
-    matching_defect(changed("ipv4_addresses", 1, **changes), code)
-    # ReserveAddress needs no expiry, and plain/management holds need no device_ref.
+def test_reservation_rules_are_only_database_backed():
+    matching_defect(changed("ipv4_addresses", 1, allocation_type="bogus"), "invalid_allocation_type")
+    # Imported rows bypass commands: a device hold without device_ref, no expiry
+    # and plain/management holds are all legal.
     for optional in ({"reserved_until": None},
                      {"allocation_type": None, "device_ref": None},
+                     {"allocation_type": "device", "device_ref": None},
                      {"allocation_type": "management", "device_ref": None}):
         spare = changed("ipv4_addresses", 1, **optional)
         assert compare(spare, source=spare).findings == ()
@@ -387,11 +404,27 @@ def test_invalid_or_naive_timestamps_are_blocked(kind, position, name, bad):
     matching_defect(changed(kind, position, **{name: bad}), "invalid_timestamp", name)
 
 
-def test_release_timestamp_rules():
-    matching_defect(changed("assignments", 1, released_at=None), "missing_release_timestamp")
-    # Negative control: a release reason is optional.
-    bare = changed("assignments", 1, release_reason=None)
-    assert compare(bare, source=bare).findings == ()
+def test_release_timestamp_pairing_is_a_command_rule_not_rechecked():
+    # Neither the database nor audit_consistency couples is_active and released_at.
+    for case in (changed("assignments", 1, released_at=None),
+                 changed("assignments", 0, released_at=STAMP),
+                 changed("assignments", 1, release_reason=None)):
+        assert compare(case, source=case).findings == ()
+    assert any("Command-only" in item for item in compare().limitations)
+    assert any("ff.md 14b" in item for item in compare().limitations)
+
+
+def test_stored_host_suffix_and_whitespace_are_accepted_like_starter_bare():
+    # _common.bare strips whitespace and a stored /32 or /128 suffix.
+    for kind, position, value in (("ipv4_addresses", 0, " 192.0.2.10/32 "),
+                                  ("ipv6_addresses", 0, "2001:db8:1::10/128")):
+        suffixed = changed(kind, position, address=value)
+        assert compare(suffixed, source=suffixed).findings == ()
+        report = compare(suffixed)  # same address, different spelling: not drift
+        assert report.content_matches and report.findings == ()
+    other = changed("ipv4_addresses", 0, address="192.0.2.11/32")
+    assert any(f.code == "content_mismatch" and f.field == "address"
+               for f in compare(other).findings)
 
 
 def test_same_instant_in_different_spelling_is_not_drift_but_other_instant_is():
