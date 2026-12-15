@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address, ip_network
 
 
@@ -193,8 +193,28 @@ def _fresh(value: datetime, as_of: datetime, maximum_age: timedelta) -> bool:
     )
 
 
+_TIMESTAMPS = ("assigned_at", "valid_until", "released_at", "reserved_until")
+
+
+def _instant(value: object) -> datetime | None:
+    """Timezone-aware ISO-8601 as a UTC instant; None if invalid or naive."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)  # Python >=3.11 accepts "Z".
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
 def _facts(row: object) -> dict[str, object]:
     result = asdict(row)
+    for name in _TIMESTAMPS:
+        instant = _instant(result.get(name))
+        if instant is not None:
+            result[name] = instant.isoformat()  # Same instant, same fact.
     for name in ("prefix", "address"):
         if name in result:
             try:
@@ -295,10 +315,24 @@ def _validate(side, extract, index, findings):
                 fail("spaces", ref, "family_mismatch")
             if space.routing_domain_ref is not None and not space.routing_domain_ref.strip():
                 fail("spaces", ref, "invalid_routing_domain")
+            for other_ref, other in networks.items():
+                if (
+                    index["spaces"][other_ref].routing_domain_ref == space.routing_domain_ref
+                    and network.version == other.version
+                    and network.overlaps(other)
+                ):
+                    fail("spaces", ref, "overlapping_space")
             networks[ref] = network
         except ValueError:
             fail("spaces", ref, "invalid_prefix")
     pool_networks = {}
+
+    def domain(pool):
+        # None is one routing domain, as in the duplicate-address key. A pool
+        # with a missing space can only be compared with its own space_ref.
+        space = index["spaces"].get(pool.space_ref)
+        return ("domain", space.routing_domain_ref) if space else ("space", pool.space_ref)
+
     for ref, pool in index["pools"].items():
         if pool.space_ref not in index["spaces"]:
             fail("pools", ref, "missing_space")
@@ -316,7 +350,7 @@ def _validate(side, extract, index, findings):
                 fail("pools", ref, "missing_purpose")
             for other_ref, other in pool_networks.items():
                 if (
-                    index["pools"][other_ref].space_ref == pool.space_ref
+                    domain(index["pools"][other_ref]) == domain(pool)
                     and network.version == other.version
                     and network.overlaps(other)
                 ):
@@ -331,6 +365,20 @@ def _validate(side, extract, index, findings):
             fail("addresses", ref, "missing_pool")
         if address.state not in {"available", "reserved", "assigned", "quarantined"}:
             fail("addresses", ref, "invalid_state")
+        elif address.state == "reserved":
+            # Starter reserve_address requires non-blank purpose and ref;
+            # reserved_until is optional.
+            for name in ("reservation_purpose", "reservation_ref"):
+                value = getattr(address, name)
+                if value is None or not value.strip():
+                    fail("addresses", ref, "missing_reservation", name)
+        else:
+            # Starter assign_address clears all three when leaving reserved.
+            for name in ("reservation_purpose", "reservation_ref", "reserved_until"):
+                if getattr(address, name) is not None:
+                    fail("addresses", ref, "unexpected_reservation", name)
+        if address.reserved_until is not None and _instant(address.reserved_until) is None:
+            fail("addresses", ref, "invalid_timestamp", "reserved_until")
         try:
             value = ip_address(address.address)
             if getattr(value, "scope_id", None) is not None:
@@ -359,6 +407,17 @@ def _validate(side, extract, index, findings):
         if not all((assignment.subject_ref.strip(), assignment.assignment_kind.strip(),
                     assignment.source_ref.strip(), assignment.assigned_at.strip())):
             fail("assignments", ref, "missing_ownership_or_provenance")
+        instants = {}
+        for name in ("assigned_at", "valid_until", "released_at"):
+            value = getattr(assignment, name)
+            if name == "assigned_at" or value is not None:
+                instants[name] = _instant(value)
+                if instants[name] is None:
+                    fail("assignments", ref, "invalid_timestamp", name)
+        start = instants.get("assigned_at")
+        for name in ("valid_until", "released_at"):
+            if start is not None and instants.get(name) is not None and instants[name] < start:
+                fail("assignments", ref, "timestamp_order", name)
         if assignment.state not in {"active", "released"}:
             fail("assignments", ref, "invalid_state")
         elif assignment.state == "active":
@@ -385,9 +444,14 @@ def _relationships(side, extract, index, findings):
         if extract.sites or extract.nas or extract.service_links:
             fail("relationships", "", "relationship_evidence_not_declared")
         return
+    site_codes = Counter(site.code for site in index["sites"].values() if site.code.strip())
     for ref, site in index["sites"].items():
         if not site.code.strip():
             fail("sites", ref, "missing_site_identity")
+        elif site_codes[site.code] > 1:
+            fail("sites", ref, "duplicate_site_code")
+    servers = Counter(nas.access_server_ref for nas in index["nas"].values()
+                      if nas.access_server_ref.strip())
     for ref, nas in index["nas"].items():
         if nas.site_ref not in index["sites"]:
             fail("nas", ref, "missing_site")
@@ -395,7 +459,9 @@ def _relationships(side, extract, index, findings):
             nas.node_ref, nas.access_server_ref, nas.capability_code, nas.source_ref
         )):
             fail("nas", ref, "missing_access_identity")
-    covered = set()
+        elif servers[nas.access_server_ref] > 1:
+            fail("nas", ref, "duplicate_access_server")
+    covered = Counter()
     relationships = set()
     for ref, link in index["service_links"].items():
         assignment = index["assignments"].get(link.assignment_ref)
@@ -417,10 +483,12 @@ def _relationships(side, extract, index, findings):
         if identity in relationships:
             fail("service_links", ref, "duplicate_relationship")
         relationships.add(identity)
-        covered.add(link.assignment_ref)
+        covered[link.assignment_ref] += 1
     for ref, assignment in index["assignments"].items():
         if assignment.state == "active" and ref not in covered:
             fail("assignments", ref, "missing_access_relationship")
+        elif assignment.state == "active" and covered[ref] > 1:
+            fail("assignments", ref, "multiple_access_relationships")
 
 
 def _retirement(evidence, as_of, maximum_age, findings):

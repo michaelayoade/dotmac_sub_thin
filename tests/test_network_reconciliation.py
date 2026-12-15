@@ -235,3 +235,82 @@ def test_wrong_reconciliation_scope_and_invalid_freshness_policy_are_refused():
         reconcile_network(SOURCE, SOURCE, tenant_id="", as_of=NOW, maximum_age=AGE)
     with pytest.raises(ValueError, match="maximum_age"):
         reconcile_network(SOURCE, SOURCE, tenant_id=TENANT, as_of=NOW, maximum_age=timedelta(0))
+
+
+def matching_defect(extract, code, field=None):
+    report = compare(extract, source=extract)
+    assert not report.content_matches
+    assert any(f.code == code and (field is None or f.field == field) for f in report.findings)
+
+
+def test_pool_overlap_across_spaces_in_one_routing_domain_is_blocked():
+    space = Space("space-other", TENANT, "ipv4", "192.0.2.0/24", "vrf-blue")
+    pool = replace(SOURCE.pools[0], ref="pool-other", space_ref=space.ref)
+    same = replace(SOURCE, spaces=SOURCE.spaces + (space,), pools=SOURCE.pools + (pool,))
+    matching_defect(same, "overlapping_pool")
+    matching_defect(same, "overlapping_space")
+    red = replace(same, spaces=SOURCE.spaces + (replace(space, routing_domain_ref="vrf-red"),))
+    report = compare(red, source=red)
+    assert report.content_matches
+    # None is one routing domain, consistent with the duplicate-address key.
+    none_a = replace(SOURCE.spaces[0], routing_domain_ref=None)
+    none_b = replace(space, routing_domain_ref=None)
+    nones = replace(same, spaces=(none_a, none_b, SOURCE.spaces[1]))
+    matching_defect(nones, "overlapping_pool")
+    matching_defect(nones, "overlapping_space")
+
+
+def test_active_assignment_with_two_access_links_is_blocked():
+    nas = replace(SOURCE.nas[0], ref="nas-2", access_server_ref="access-server-2")
+    link = replace(SOURCE.service_links[0], ref="link-2", nas_ref="nas-2",
+                   subscriber_ref="subscriber-2")
+    two = replace(SOURCE, nas=SOURCE.nas + (nas,), service_links=SOURCE.service_links + (link,))
+    matching_defect(two, "multiple_access_relationships")
+
+
+@pytest.mark.parametrize("changes,code,field", [
+    ({"reservation_purpose": ""}, "missing_reservation", "reservation_purpose"),
+    ({"reservation_ref": None}, "missing_reservation", "reservation_ref"),
+    ({"reservation_ref": " "}, "missing_reservation", "reservation_ref"),
+    ({"state": "available"}, "unexpected_reservation", "reservation_purpose"),
+    ({"state": "quarantined"}, "unexpected_reservation", "reservation_ref"),
+])
+def test_reservation_fields_follow_address_state(changes, code, field):
+    matching_defect(changed("addresses", 1, **changes), code, field)
+    # reserved_until is optional on a reserved address.
+    optional = changed("addresses", 1, reserved_until=None)
+    assert compare(optional, source=optional).content_matches
+    leftover = changed("addresses", 0, reserved_until="2026-12-16T00:00:00+00:00")
+    matching_defect(leftover, "unexpected_reservation", "reserved_until")
+
+
+@pytest.mark.parametrize("kind,position,name", [
+    ("assignments", 0, "assigned_at"), ("assignments", 0, "valid_until"),
+    ("assignments", 1, "released_at"), ("addresses", 1, "reserved_until"),
+])
+@pytest.mark.parametrize("bad", ["not-a-time", "2026-12-15T11:30:00", ""])
+def test_invalid_or_naive_timestamps_are_blocked(kind, position, name, bad):
+    matching_defect(changed(kind, position, **{name: bad}), "invalid_timestamp", name)
+
+
+def test_timestamp_order_is_checked():
+    early = "2026-12-15T11:00:00+00:00"
+    matching_defect(changed("assignments", 1, released_at=early), "timestamp_order", "released_at")
+    matching_defect(changed("assignments", 0, valid_until=early), "timestamp_order", "valid_until")
+
+
+def test_same_instant_in_different_spelling_is_not_drift_but_other_instant_is():
+    same = changed("assignments", 0, assigned_at="2026-12-15T11:30:00Z")
+    assert compare(same).content_matches
+    offset = changed("assignments", 0, assigned_at="2026-12-15T12:30:00+01:00")
+    assert compare(offset).content_matches
+    other = changed("assignments", 0, assigned_at="2026-12-15T11:31:00Z")
+    report = compare(other)
+    assert any(f.code == "content_mismatch" and f.field == "assigned_at" for f in report.findings)
+
+
+def test_duplicate_site_code_and_access_server_are_blocked():
+    site = replace(SOURCE.sites[0], ref="site-2")
+    matching_defect(replace(SOURCE, sites=SOURCE.sites + (site,)), "duplicate_site_code")
+    nas = replace(SOURCE.nas[0], ref="nas-2")
+    matching_defect(replace(SOURCE, nas=SOURCE.nas + (nas,)), "duplicate_access_server")
