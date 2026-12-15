@@ -10,12 +10,11 @@ import pytest
 @pytest.mark.skip(
     reason=(
         "GATE customers-ensure-account-holder: concurrent first quotes for one new "
-        "party can create two ACCOUNT_HOLDER accounts, after which every later "
-        "intake for that party hits Customers Conflict. Needs a released Starter "
-        "Customers API ensure_party_account_holder(db, scope, party_system, "
-        "party_reference, account_number, display_name) -> (account, created) under "
-        "a tenant+party lock, and a hosted Postgres two-session test. Sub must not "
-        "serialize this itself."
+        "party need the Starter Customers ensure_party_account_holder (PartyHolder "
+        "created/reopened, typed refusals, reopen_account), proposed in Starter PR "
+        "#1244. Stays skipped until a RELEASED Customers successor exists, then "
+        "needs a hosted Postgres two-session test. Sub must not serialize this "
+        "itself."
     )
 )
 def test_concurrent_first_quotes_for_one_party_create_exactly_one_account():

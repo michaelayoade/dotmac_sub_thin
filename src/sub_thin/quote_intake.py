@@ -16,6 +16,8 @@ from typing import Literal, Protocol
 EVENT_TYPE = "sales.accepted-quote.v1"
 INTAKE_SCOPE = "sub_thin.sales.accepted-quote-intake.v1"
 IDENTITY_SCOPE = "sub_thin.sales.accepted-quote-identity.v1"
+# Intake never activates an account; it passes this to Customers every time.
+INTAKE_ACCOUNT_STATUS = "PROSPECT"
 
 
 class IntakeRefused(ValueError):
@@ -34,12 +36,42 @@ class IntakeHeld(RuntimeError):
     """
 
 
-class CustomerAmbiguous(Exception):
-    """Customers `Conflict`: several accounts hold one party reference.
+class IntakeConfigurationError(RuntimeError):
+    """Deployment/configuration defect; NOT a hold and NOT retryable.
 
-    A Customers adapter maps the released `Conflict` from
-    `get_account_by_party_reference` to this. It is a real business decision
-    for a person, so intake holds (recoverable) rather than refusing.
+    Raised for Customers `HolderIsolationRequired` (the session is not on the
+    required isolation level) and for a missing account-number policy. Redelivery
+    cannot heal these; a relay adapter must treat it as terminal and alert, never
+    retry it as a business hold.
+    """
+
+
+class CustomerAmbiguous(Exception):
+    """Customers `PartyHolderAmbiguous`: several accounts hold one party.
+
+    A real business decision for a person, so intake holds (recoverable)
+    rather than refusing.
+    """
+
+
+class AccountNumberTaken(Exception):
+    """Customers `AccountNumberTaken`: the allocated number collided.
+
+    Redelivery calls the account-number callable again, so a hold heals.
+    """
+
+
+class FieldTooLong(Exception):
+    """Customers `FieldTooLong`: a value exceeds the stored width.
+
+    Never truncated: intake holds visibly so a person decides.
+    """
+
+
+class HolderIsolationRequired(Exception):
+    """Customers `HolderIsolationRequired` (a CustomerError, not a Conflict).
+
+    Intake converts it to IntakeConfigurationError; it is never a hold.
     """
 
 
@@ -109,7 +141,24 @@ class CustomerResolution:
     tenant_id: str
     subject: Subject
     account_id: str
-    disposition: Literal["created", "reused"]
+    disposition: Literal["created", "reused", "reopened"]
+    # Customers account status after the call, as an upper-case name
+    # ("PROSPECT", "ACTIVE", "SUSPENDED", "CLOSED"). Intake never changes it
+    # except through the Customers reopen performed inside ensure.
+    status: str = "PROSPECT"
+
+
+@dataclass(frozen=True)
+class AuditEvent:
+    """Caller audit event for a Customers effect intake caused."""
+
+    tenant_id: str
+    actor_id: str
+    action: str
+    account_id: str
+    quote_id: str
+    source_event_id: str
+    detail: str
 
 
 @dataclass(frozen=True)
@@ -134,7 +183,7 @@ class IntakeReceipt:
     source_event_id: str
     digest: str
     account_id: str
-    customer_disposition: Literal["created", "reused"]
+    customer_disposition: Literal["created", "reused", "reopened"]
     lines: tuple[LineDisposition, ...]
     snapshot: bytes
 
@@ -168,28 +217,34 @@ class ProductMappings(Protocol):
 
 
 class Customers(Protocol):
-    def resolve_or_create(
-        self, actor: IntakeActor, subject: Subject, display_name: str
+    def ensure_account_holder(
+        self,
+        actor: IntakeActor,
+        subject: Subject,
+        display_name: str,
+        account_number: Callable[[], str],
+        status: str,
     ) -> CustomerResolution | None:
-        """Use canonical Customers services and a tenant-scoped party lookup.
+        """Mirror Customers `ensure_party_account_holder` under its lock.
 
-        Reuse an existing ACCOUNT_HOLDER link. Only create with an explicit
-        verified subject and configured account-number policy; unresolved
-        identity returns None. An empty display_name blocks CREATION only
-        (returns None -> IntakeHeld); reuse of an existing ACCOUNT_HOLDER link
-        is unaffected. Never merge by name or activate an account.
+        Intake always passes status="PROSPECT" and never activates. The
+        callable allocates a number only when an account is created. Mapping
+        of the released result: `created` -> "created"; `reopened` (a CLOSED
+        holder returned to the passed status, same id and number) ->
+        "reopened"; otherwise "reused". `status` is the account's status after
+        the call. A SUSPENDED holder is returned unchanged.
 
-        Mapping of released lookup outcomes: a found ACCOUNT_HOLDER link is
-        reused (caller checks account status); `NotFound` is the create/None
-        path; Customers `Conflict` (more than one account) must be raised as
-        CustomerAmbiguous, which intake turns into IntakeHeld.
+        Typed Customers errors must be raised as the Sub-side exceptions in
+        this module, never leaked: PartyHolderAmbiguous -> CustomerAmbiguous;
+        AccountNumberTaken -> AccountNumberTaken; FieldTooLong -> FieldTooLong;
+        HolderIsolationRequired -> HolderIsolationRequired. Catch the specific
+        subclasses before any broad `Conflict`. An empty display_name blocks
+        CREATION only (return None -> IntakeHeld); reuse and reopen of an
+        existing holder must not depend on it. Never merge by name.
 
-        NOT guaranteed here: party-level serialization. Two concurrent first
-        quotes for one new party can both miss the lookup and both create an
-        account. That requires an owner-side atomic "ensure account holder
-        for party" in Customers; see the named gate in
-        tests/test_quote_intake_integration_gates.py.
         All mutations share the ledger transaction, without a commit.
+        Gate customers-ensure-account-holder stays skipped until a released
+        Customers successor exists (Starter PR #1244).
         """
         ...
 
@@ -223,12 +278,28 @@ class IntakeLedger(Protocol):
         """
         ...
 
+    def record_audit(self, event: AuditEvent) -> None:
+        """Record a caller audit event in the SAME transaction as the receipt.
+
+        Sub has no audit mechanism in this tree today, so this is the port a
+        concrete adapter must bind (kernel/outbox audit). It rolls back with
+        `atomic()`; a replay returns the stored receipt and never reaches it.
+        """
+        ...
+
+
+def _no_account_numbers() -> str:
+    raise IntakeConfigurationError("account_number_policy_missing")
+
 
 @dataclass(frozen=True)
 class QuoteIntake:
     sales: SalesVerifier
     authorization: IntakeAuthorization
     mappings: ProductMappings
+    # Account-number allocator, called by Customers only when it creates an
+    # account. The default fails closed (non-retryable configuration error).
+    account_numbers: Callable[[], str] = _no_account_numbers
 
     def deliver(
         self, delivery: Delivery, actor: IntakeActor, ledger: IntakeLedger
@@ -246,20 +317,52 @@ class QuoteIntake:
         def apply() -> IntakeOutcome:
             lines = tuple(self._map_line(quote.tenant_id, line) for line in quote.lines)
             try:
-                customer = ledger.customers.resolve_or_create(
-                    actor, quote.subject, quote.subject_label
+                customer = ledger.customers.ensure_account_holder(
+                    actor,
+                    quote.subject,
+                    quote.subject_label,
+                    self.account_numbers,
+                    INTAKE_ACCOUNT_STATUS,
                 )
+            # Specific subclasses only; nothing here is a broad Conflict.
             except CustomerAmbiguous as exc:
                 raise IntakeHeld("accepted_quote_subject_ambiguous") from exc
+            except AccountNumberTaken as exc:
+                raise IntakeHeld("accepted_quote_account_number_taken") from exc
+            except FieldTooLong as exc:
+                raise IntakeHeld("accepted_quote_field_too_long") from exc
+            except HolderIsolationRequired as exc:
+                raise IntakeConfigurationError(
+                    "customers_holder_isolation_required"
+                ) from exc
             if customer is None:
                 raise IntakeHeld("accepted_quote_subject_unresolved")
             if (
                 customer.tenant_id != quote.tenant_id
                 or customer.subject != quote.subject
                 or not customer.account_id.strip()
-                or customer.disposition not in {"created", "reused"}
+                or customer.disposition not in {"created", "reused", "reopened"}
             ):
                 raise IntakeRefused("accepted_quote_customer_mismatch")
+            # SUSPENDED: returned unchanged by Customers and never reactivated
+            # here. Intake HOLDS (recoverable, no receipt): a person decides
+            # whether a suspended customer may order; fail-closed.
+            if customer.status == "SUSPENDED":
+                raise IntakeHeld("accepted_quote_account_suspended")
+            if customer.status not in {"PROSPECT", "ACTIVE"}:
+                raise IntakeRefused("accepted_quote_customer_mismatch")
+            if customer.disposition == "reopened":
+                ledger.record_audit(
+                    AuditEvent(
+                        tenant_id=quote.tenant_id,
+                        actor_id=actor.actor_id,
+                        action="customers.account.reopened",
+                        account_id=customer.account_id,
+                        quote_id=quote.quote_id,
+                        source_event_id=quote.event_id,
+                        detail=f"CLOSED->{customer.status}",
+                    )
+                )
             # Mapped means a selected offer only. There is deliberately no
             # orders/subscriptions/access port: readiness and verified
             # activation belong to later, independently authorized owners.
