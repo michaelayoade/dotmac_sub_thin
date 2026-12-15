@@ -15,6 +15,7 @@ from sub_thin.quote_intake import (
     EVENT_TYPE,
     IDENTITY_SCOPE,
     INTAKE_SCOPE,
+    CustomerAmbiguous,
     CustomerResolution,
     Delivery,
     IntakeActor,
@@ -43,6 +44,7 @@ QUOTE = VerifiedQuote(
         QuoteLine("synthetic-line-install", 2, None, None),
     ),
     b"synthetic opaque verified snapshot; no Sales schema reproduced",
+    "Synthetic Subscriber",
 )
 
 
@@ -69,9 +71,12 @@ class SyntheticAuthorization:
 class SyntheticMappings:
     wrong_tenant = False
     calls = 0
+    missing = False
 
     def find_offer(self, tenant_id, line):
         self.calls += 1
+        if self.missing:
+            return None
         return OfferMapping(
             "synthetic-tenant-b" if self.wrong_tenant else tenant_id,
             line.catalogue_ref,
@@ -93,6 +98,8 @@ class SyntheticStore:
         self.unresolved = False
         self.fail_after_customer = False
         self.bad_customer = False
+        self.ambiguous = False
+        self.display_names = []
 
     def commit(self):
         self.committed = deepcopy(self.rows)
@@ -121,8 +128,11 @@ class SyntheticStore:
         self.rows["ledger"][identity] = (fingerprint, outcome)
         return outcome
 
-    def resolve_or_create(self, actor, subject):
+    def resolve_or_create(self, actor, subject, display_name):
         self.customer_calls += 1
+        self.display_names.append(display_name)
+        if self.ambiguous:
+            raise CustomerAmbiguous()
         if self.unresolved:
             return None
         identity = (actor.tenant_id, subject.system, subject.opaque_id)
@@ -156,7 +166,7 @@ def test_first_delivery_records_customer_two_identities_and_line_trace(harness):
     assert outcome.receipt.snapshot is QUOTE.snapshot
     assert [line.line_id for line in outcome.receipt.lines] == [line.line_id for line in QUOTE.lines]
     assert [line.disposition for line in outcome.receipt.lines] == [
-        "mapped", "refused:no_catalogue_mapping"
+        "mapped", "not_catalogue"
     ]
     assert outcome.receipt.lines[0].offer_version_id == "synthetic-offer-version-1"
     assert outcome.receipt.lines[1].offer_version_id is None
@@ -276,6 +286,7 @@ def test_actor_and_tenant_refusals_precede_customer_access(harness, failure):
     {"event_id": "synthetic-other-event"},
     {"subject": Subject("label", "Synthetic Subscriber", "1")},
     {"subject": Subject("party", "", "1")},
+    {"subject": Subject("party", "synthetic-party-9", "  ")},
     {"digest": "invalid"},
     {"lines": (QUOTE.lines[0], QUOTE.lines[0])},
     {"snapshot": b""},
@@ -296,3 +307,55 @@ def test_foreign_offer_mapping_is_refused_before_customer_creation(harness):
         intake.deliver(DELIVERY, ACTOR, store)
     assert store.customer_calls == 0
     assert store.rows == {"accounts": {}, "ledger": {}}
+
+
+def test_unmapped_catalogue_line_holds_without_receipt_then_heals_on_redelivery(harness):
+    intake, store, _, _, mappings = harness
+    mappings.missing = True
+    with pytest.raises(IntakeHeld, match="accepted_quote_offer_unmapped"):
+        intake.deliver(DELIVERY, ACTOR, store)
+    # Held, not a stored (replayable) refusal: no receipt, no customer.
+    assert store.rows == {"accounts": {}, "ledger": {}}
+    assert store.customer_calls == 0
+    mappings.missing = False  # configuration added later
+    outcome = intake.deliver(DELIVERY, ACTOR, store)
+    assert not outcome.replayed
+    assert [line.disposition for line in outcome.receipt.lines] == [
+        "mapped", "not_catalogue"]
+
+
+def test_line_without_catalogue_ref_is_not_catalogue_and_never_looked_up(harness):
+    intake, store, _, _, mappings = harness
+    mappings.missing = True  # would hold if the free-text line were looked up
+    verifier_quote = replace(QUOTE, lines=(
+        QuoteLine("synthetic-line-install", 1, None, None),
+        QuoteLine("synthetic-line-discount", 2, None, None),
+    ))
+    intake.sales.quote = verifier_quote
+    outcome = intake.deliver(DELIVERY, ACTOR, store)
+    assert [line.disposition for line in outcome.receipt.lines] == [
+        "not_catalogue", "not_catalogue"]
+    assert mappings.calls == 0
+
+
+def test_subject_without_version_is_accepted_as_released_sales_allows(harness):
+    intake, store, verifier, _, _ = harness
+    verifier.quote = replace(QUOTE, subject=Subject("party", "synthetic-party-9", None))
+    outcome = intake.deliver(DELIVERY, ACTOR, store)
+    assert outcome.receipt.customer_disposition == "created"
+
+
+def test_customers_conflict_holds_and_leaves_no_effect(harness):
+    intake, store, _, _, _ = harness
+    store.ambiguous = True
+    with pytest.raises(IntakeHeld, match="accepted_quote_subject_ambiguous"):
+        intake.deliver(DELIVERY, ACTOR, store)
+    assert store.rows == {"accounts": {}, "ledger": {}}
+    store.ambiguous = False  # a person resolved the duplicate
+    assert not intake.deliver(DELIVERY, ACTOR, store).replayed
+
+
+def test_subject_label_is_carried_to_customers_as_display_name(harness):
+    intake, store, _, _, _ = harness
+    intake.deliver(DELIVERY, ACTOR, store)
+    assert store.display_names == ["Synthetic Subscriber"]

@@ -178,7 +178,7 @@ def test_first_delivery_resolves_one_customer_and_traces_each_line(
     counts = probe.counts()
     assert counts["accounts"] == 1
     assert counts["party_refs"] == 1
-    assert probe.dispositions() == {1: "mapped", 2: "refused:no_catalogue_mapping"}
+    assert probe.dispositions() == {1: "mapped", 2: "not_catalogue"}
     assert counts["subscriptions"] == 0
     assert counts["activated_orders"] == 0
     assert probe.outbox(accepted_quote_event.id).status == "sent"
@@ -199,7 +199,7 @@ def test_unmapped_installation_line_is_refused_not_inferred(
     intake_transport.deliver(accepted_quote_event, tenant_db)
     tenant_db.commit()
 
-    assert probe.dispositions()[2] == "refused:no_catalogue_mapping"
+    assert probe.dispositions()[2] == "not_catalogue"
     counts = probe.counts()
     assert counts["subscriptions"] == 0
     assert counts["activated_orders"] == 0

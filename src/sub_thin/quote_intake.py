@@ -26,6 +26,15 @@ class IntakeHeld(RuntimeError):
     """Recoverable business prerequisite; never a successful intake receipt."""
 
 
+class CustomerAmbiguous(Exception):
+    """Customers `Conflict`: several accounts hold one party reference.
+
+    A Customers adapter maps the released `Conflict` from
+    `get_account_by_party_reference` to this. It is a real business decision
+    for a person, so intake holds (recoverable) rather than refusing.
+    """
+
+
 class LedgerConflict(Exception):
     """Adapter translation of kernel IdempotencyConflict, never silent replay."""
 
@@ -34,7 +43,9 @@ class LedgerConflict(Exception):
 class Subject:
     system: str
     opaque_id: str
-    revision: str
+    # Released Sales allows `SalesSubjectRef.version` to be None. Absence is
+    # accepted here; a blank (non-None) revision is still refused.
+    revision: str | None
 
 
 @dataclass(frozen=True)
@@ -56,6 +67,10 @@ class VerifiedQuote:
     # Exact producer snapshot retained for audit/amount tracing. Sales owns
     # parsing, decimal validation, schema and canonical digest computation.
     snapshot: bytes
+    # Sales `sales_subject_label`, carried so account creation never has to
+    # invent or fetch a display name. Empty means unknown; the Customers
+    # adapter must then not create (returns None -> IntakeHeld).
+    subject_label: str = ""
 
 
 @dataclass(frozen=True)
@@ -92,7 +107,11 @@ class CustomerResolution:
 class LineDisposition:
     line_id: str
     position: int
-    disposition: Literal["mapped", "refused:no_catalogue_mapping"]
+    # "mapped": explicit catalogue mapping found. "not_catalogue": the line
+    # carries no catalogue_ref (free text, discount); nothing to map and
+    # nothing inferred. A catalogue line WITHOUT a mapping is never recorded:
+    # it raises IntakeHeld so redelivery heals once configuration exists.
+    disposition: Literal["mapped", "not_catalogue"]
     offer_version_id: str | None = None
 
 
@@ -138,13 +157,25 @@ class ProductMappings(Protocol):
 
 class Customers(Protocol):
     def resolve_or_create(
-        self, actor: IntakeActor, subject: Subject
+        self, actor: IntakeActor, subject: Subject, display_name: str
     ) -> CustomerResolution | None:
         """Use canonical Customers services and a tenant-scoped party lookup.
 
         Reuse an existing ACCOUNT_HOLDER link. Only create with an explicit
         verified subject and configured account-number policy; unresolved
-        identity returns None. Never merge by name or activate an account.
+        identity (including an empty display_name) returns None. Never merge
+        by name or activate an account.
+
+        Mapping of released lookup outcomes: a found ACCOUNT_HOLDER link is
+        reused (caller checks account status); `NotFound` is the create/None
+        path; Customers `Conflict` (more than one account) must be raised as
+        CustomerAmbiguous, which intake turns into IntakeHeld.
+
+        NOT guaranteed here: party-level serialization. Two concurrent first
+        quotes for one new party can both miss the lookup and both create an
+        account. That requires an owner-side atomic "ensure account holder
+        for party" in Customers; see the named gate in
+        tests/test_quote_intake_integration_gates.py.
         All mutations share the ledger transaction, without a commit.
         """
         ...
@@ -201,7 +232,12 @@ class QuoteIntake:
 
         def apply() -> IntakeOutcome:
             lines = tuple(self._map_line(quote.tenant_id, line) for line in quote.lines)
-            customer = ledger.customers.resolve_or_create(actor, quote.subject)
+            try:
+                customer = ledger.customers.resolve_or_create(
+                    actor, quote.subject, quote.subject_label
+                )
+            except CustomerAmbiguous as exc:
+                raise IntakeHeld("accepted_quote_subject_ambiguous") from exc
             if customer is None:
                 raise IntakeHeld("accepted_quote_subject_unresolved")
             if (
@@ -253,8 +289,10 @@ class QuoteIntake:
             raise IntakeRefused("accepted_quote_snapshot_required")
         if len(quote.digest) != 64 or any(c not in "0123456789abcdef" for c in quote.digest):
             raise IntakeRefused("accepted_quote_digest_invalid")
-        if quote.subject.system != "party" or not all(
-            value.strip() for value in (quote.subject.opaque_id, quote.subject.revision)
+        if (
+            quote.subject.system != "party"
+            or not quote.subject.opaque_id.strip()
+            or (quote.subject.revision is not None and not quote.subject.revision.strip())
         ):
             raise IntakeRefused("accepted_quote_subject_invalid")
         if (
@@ -267,9 +305,13 @@ class QuoteIntake:
             raise IntakeRefused("accepted_quote_lines_invalid")
 
     def _map_line(self, tenant_id: str, line: QuoteLine) -> LineDisposition:
-        mapping = self.mappings.find_offer(tenant_id, line) if line.catalogue_ref else None
+        if not line.catalogue_ref:
+            return LineDisposition(line.line_id, line.position, "not_catalogue")
+        mapping = self.mappings.find_offer(tenant_id, line)
         if mapping is None:
-            return LineDisposition(line.line_id, line.position, "refused:no_catalogue_mapping")
+            # Configuration gap, not a permanent input fault: no receipt is
+            # stored, so redelivery after the mapping exists heals the quote.
+            raise IntakeHeld("accepted_quote_offer_unmapped")
         if (
             mapping.tenant_id != tenant_id
             or mapping.catalogue_ref != line.catalogue_ref
