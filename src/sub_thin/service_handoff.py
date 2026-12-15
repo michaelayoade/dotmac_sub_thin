@@ -313,6 +313,14 @@ _DELIVERY_NAMES = ("delivery_run", "delivery_plan", "activation_task",
 _NA_ALLOWED = frozenset({"delivery_plan", "activation_task", "field_work"})
 
 
+# Typed refusals of the network-owned pool port (ff §14b). Anything else is an
+# unknown contract and refuses; access.wrong_tenant is an integrity break.
+_POOL_REFUSAL_CODES = frozenset({
+    "access.nas_unknown", "access.nas_without_site", "access.nas_site_ambiguous",
+    "access.no_customer_pool", "access.wrong_tenant",
+})
+
+
 def _aware(value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise HandoffRefused("timezone_required")
@@ -460,32 +468,38 @@ class ServiceHandoff:
             raise HandoffRefused("access_family_unknown")
         if self.access_pools is None or self.access_ledger is None:
             raise HandoffRefused("access_ports_unconfigured")
-        site = f"{view.nas_reference}:{view.access_family}"
+        pool_scope = f"{view.nas_reference}:{view.access_family}"
         try:
             pools = self.access_pools.select_access_pools(
                 tenant_id=identity.tenant_id, nas_ref=view.nas_reference,
                 family=view.access_family)
         except AccessPoolRefused as refusal:
+            if refusal.code == "access.wrong_tenant":
+                # Integrity break, like the handoff's own wrong_tenant.
+                raise HandoffRefused("wrong_tenant") from refusal
+            if refusal.code not in _POOL_REFUSAL_CODES:
+                raise HandoffRefused("access_pool_refusal_unknown") from refusal
             reason = ("no_access_pool_for_site" if refusal.code == "access.no_customer_pool"
                       else refusal.code)
-            # Incident keyed by NAS and family, not by selector evidence text.
-            return self._support(view, reason, site, False)
+            # Incident keyed by NAS and family; the selector's evidence text is
+            # audit payload only (it must be stable per incident, because
+            # owners dedupe support by key AND exact content).
+            return self._support(view, reason, pool_scope, False,
+                                 detail=refusal.evidence_reference or None)
         if pools.family != view.access_family:
             raise HandoffRefused("access_pools_wrong_family")
         pool_ids = tuple(sorted(set(pools.pool_ids), key=str))
         if not pool_ids:
             # One support item, no cross-site fallback.
-            return self._support(view, "no_access_pool_for_site", site, False)
+            return self._support(view, "no_access_pool_for_site", pool_scope, False,
+                                 detail=pools.evidence_ref or None)
         request = AccessRequest(view.subscription_id, view.subscriber_id,
                                 view.access_family, pool_ids)
         fingerprint = request.fingerprint()
         key = identity.key(f"access:{view.access_family}")
-        record = self.access_ledger.begin(key, fingerprint)
-        if record.fingerprint != fingerprint:
-            # Different content under the same key: support, no effect. Keyed
-            # by both fingerprints so one incident opens one item.
-            return self._support(view, "access_request_conflict",
-                                 f"{record.fingerprint}:{fingerprint}", False)
+        conflict = self._resolve_access_record(view, key, fingerprint)
+        if conflict is not None:
+            return conflict
         # Always (re-)issue while the view shows no assignment: a begun record
         # without result is a lost ack or crash; IPAM returns the same row.
         try:
@@ -496,6 +510,31 @@ class ServiceHandoff:
             return self._support(view, f"access_{refusal.code}", fingerprint, True)
         self.access_ledger.complete(key, ref)
         return HandoffOutcome("access_requested", ref)
+
+    def _resolve_access_record(self, view: ServiceView, key: str,
+                               fingerprint: str) -> HandoffOutcome | None:
+        """Begin the ledger record; self-heal a stale one.
+
+        Precondition: the view was read after the owner commit, under the
+        per-key serialisation the AccessLedger requires. Access evidence derives
+        only from the IPAM row, so with no access assignment in the view nothing
+        is allocated for this (subscription, family): a record with different
+        content is stale (pool change after a release or before the first
+        success). Abandon it, begin the new content and let the caller re-issue;
+        no support item. A different fingerprint while an assignment IS present
+        is a genuine content change of a live service: support. (The normal
+        entry only runs without an assignment; the guard is defensive.)"""
+        record = self.access_ledger.begin(key, fingerprint)
+        if record.fingerprint == fingerprint:
+            return None
+        if view.access_assignment is None:
+            self.access_ledger.abandon(key, record.fingerprint)
+            record = self.access_ledger.begin(key, fingerprint)
+            if record.fingerprint == fingerprint:
+                return None
+        # Keyed by both fingerprints so one incident opens one item.
+        return self._support(view, "access_request_conflict",
+                             f"{record.fingerprint}:{fingerprint}", False)
 
     def _check(self, view: ServiceView, item: Evidence, stage: str,
                allow_not_applicable: bool = False) -> HandoffOutcome | None:
@@ -513,11 +552,13 @@ class ServiceHandoff:
                              item.progress == Progress.RETRYABLE)
 
     def _support(self, view: ServiceView, reason: str, evidence: str,
-                 retryable: bool) -> HandoffOutcome:
+                 retryable: bool, detail: str | None = None) -> HandoffOutcome:
         # Distinct owner evidence can represent a new incident. Re-delivery
         # of the same failure cannot open another ticket or schedule a retry.
         incident = sha256(f"{reason}\0{evidence}".encode()).hexdigest()
         ref = self.owners.support(view, key=view.identity.key(f"support:{incident}"),
-                                  reason=reason, evidence_reference=evidence,
+                                  reason=reason,
+                                  evidence_reference=(evidence if not detail
+                                                      else f"{evidence}|{detail}"),
                                   retryable=retryable)
         return HandoffOutcome("support_required", ref, reason)

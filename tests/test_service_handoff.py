@@ -578,24 +578,38 @@ def test_crash_between_begin_and_call_then_replay_allocates_once():
     assert len(owners.allocations) == 1
 
 
-def test_conflicting_content_opens_one_support_item_and_allocates_nothing_new():
+def test_pool_change_after_a_release_reissues_without_support():
     owners, ledger = Owners(access_view()), Ledger()
-    access_advance(owners, ledger=ledger)
-    for _ in range(2):
-        result = access_advance(owners, pools=Pools((POOL_A, POOL_B)), ledger=ledger)
-        assert (result.status, result.reason) == ("support_required", "access_request_conflict")
-    assert len(allocations(owners)) == 1
-    assert len(support_items(owners)) == 1 and support_items(owners)[0][2] is False
+    access_advance(owners, pools=Pools((POOL_A, POOL_B)), ledger=ledger)
+    owners.allocations.clear()  # released while still IN_DELIVERY: view shows none
+    result = access_advance(owners, pools=Pools((POOL_A, POOL_B, POOL_C)), ledger=ledger)
+    assert (result.status, result.reference) == ("access_requested", "address-1")
+    assert len(allocations(owners)) == 2 and len(owners.allocations) == 1
+    assert allocations(owners)[1][2].pool_ids == (POOL_A, POOL_B, POOL_C)
+    assert not support_items(owners)
 
 
-def test_conflict_after_lost_ack_is_support_not_a_second_allocate():
+def test_pool_change_before_first_success_reissues_without_support():
     owners, ledger = Owners(access_view()), Ledger()
     owners.lose_ack = True
     with pytest.raises(TimeoutError):
-        access_advance(owners, ledger=ledger)
-    result = access_advance(owners, pools=Pools((POOL_A,)), ledger=ledger)
-    assert result.reason == "access_request_conflict"
-    assert len(allocations(owners)) == 1
+        access_advance(owners, pools=Pools((POOL_A,)), ledger=ledger)
+    result = access_advance(owners, pools=Pools((POOL_A, POOL_B)), ledger=ledger)
+    assert (result.status, result.reference) == ("access_requested", "address-1")
+    assert len(owners.allocations) == 1  # IPAM dedupes per (subscription, family)
+    assert not support_items(owners)
+
+
+def test_conflict_while_an_assignment_is_present_opens_one_support_item():
+    owners, ledger = Owners(access_view(access_assignment=evidence("access-1"))), Ledger()
+    handoff = ServiceHandoff(owners, access_pools=Pools(), access_ledger=ledger)
+    ledger.begin(ACCESS_KEY, "stored-fingerprint")
+    for _ in range(2):
+        result = handoff._resolve_access_record(owners.view, ACCESS_KEY, "new-fingerprint")
+        assert (result.status, result.reason) == ("support_required", "access_request_conflict")
+    assert ledger.records[ACCESS_KEY].fingerprint == "stored-fingerprint"  # not abandoned
+    assert not allocations(owners) and len(support_items(owners)) == 1
+    assert support_items(owners)[0][2] is False
 
 
 @pytest.mark.parametrize("code", ["pool_exhausted", "pool_not_allocatable"])
@@ -654,15 +668,29 @@ def test_no_pool_opens_exactly_one_support_item_and_never_allocates(refusal):
 
 @pytest.mark.parametrize("code", [
     "access.nas_unknown", "access.nas_without_site", "access.nas_site_ambiguous",
-    "access.wrong_tenant",
 ])
 def test_other_pool_refusals_open_one_support_item_with_that_code(code):
     owners = Owners(access_view())
-    pools = Pools(refusal=AccessPoolRefused(code, "changing-evidence"))
+    pools = Pools(refusal=AccessPoolRefused(code, "evidence-1"))
     assert access_advance(owners, pools=pools).reason == code
-    pools.refusal = AccessPoolRefused(code, "other-evidence-text")
     assert access_advance(owners, pools=pools).reason == code
     assert not allocations(owners) and len(support_items(owners)) == 1
+    # Evidence text is audit payload; the incident key is NAS and family only.
+    assert support_items(owners)[0][1] == "nas-1:ipv4|evidence-1"
+
+
+def test_wrong_tenant_pool_refusal_is_an_integrity_refusal_not_support():
+    owners = Owners(access_view())
+    with pytest.raises(HandoffRefused, match="wrong_tenant"):
+        access_advance(owners, pools=Pools(refusal=AccessPoolRefused("access.wrong_tenant")))
+    assert not allocations(owners) and not owners.effects
+
+
+def test_unknown_pool_refusal_code_refuses():
+    owners = Owners(access_view())
+    with pytest.raises(HandoffRefused, match="access_pool_refusal_unknown"):
+        access_advance(owners, pools=Pools(refusal=AccessPoolRefused("access.surprise")))
+    assert not allocations(owners) and not owners.effects
 
 
 def test_pools_for_the_wrong_family_refuse_with_no_effect():
