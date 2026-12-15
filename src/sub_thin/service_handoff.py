@@ -96,7 +96,10 @@ class ServiceView:
     delivery_plan: Evidence
     activation_task: Evidence
     field_work: Evidence
-    access_assignment: Evidence
+    # None = no access allocation has been requested yet (the handoff then
+    # requests one). A present PENDING item means the owner already holds the
+    # request: wait, never re-request. SUCCEEDED is never re-requested.
+    access_assignment: Evidence | None
     equipment: Evidence
     coverage: Coverage | None
     # Funding decisions are owned by Billing/Money Flows, not payment callbacks.
@@ -119,6 +122,24 @@ class ServiceView:
     #   3. the adapter leaves decided_at empty, so Starter orders decisions by
     #      its own clock.
     readiness_decided_by_handoff: bool | None = None
+    # Inputs of the access (IP) allocation request. All four come from owners,
+    # never from a request field; any None refuses (fail closed) when an
+    # allocation is needed.
+    #   subscription_id: the released Subscriptions order/subscription link.
+    #     NEXT MISSING LINK: nothing in Sub Thin or in this view supplies it
+    #     today, and Subscriptions creates the subscription only after
+    #     activation (establish_subscription), later than this step. An
+    #     adapter must provide an order-time subscription id, or the sequence
+    #     must change; that is an owner decision.
+    #   subscriber_id: the subscriber of that subscription.
+    #   nas_reference: the NAS serving the service, from the network_access
+    #     owner record (never a label or location name).
+    #   access_family: "ipv4" or "ipv6". One family per view; offers needing
+    #     both are an open question.
+    subscription_id: UUID | None = None
+    subscriber_id: UUID | None = None
+    nas_reference: str | None = None
+    access_family: str | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +147,77 @@ class HandoffOutcome:
     status: str
     reference: str
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class AccessRequest:
+    """Input of IPAM AllocateAddress(pool_ids, subscription_id, subscriber_id,
+    family, ...) as issued by a future adapter. IPAM is idempotent per
+    (tenant, subscription_id, family) but has no content fingerprint (C-2), so
+    Sub fingerprints the content itself. pool_ids must be the deterministic
+    set (C-1), sorted by id."""
+    subscription_id: UUID
+    subscriber_id: UUID
+    family: str
+    pool_ids: tuple[UUID, ...]
+
+    def __post_init__(self) -> None:
+        if self.family not in ("ipv4", "ipv6"):
+            raise HandoffRefused("invalid:access_family")
+        if not self.pool_ids:
+            raise HandoffRefused("invalid:empty_pool_ids")
+        if list(self.pool_ids) != sorted(set(self.pool_ids), key=str):
+            raise HandoffRefused("invalid:pool_ids_not_sorted_unique")
+
+    def fingerprint(self) -> str:
+        parts = (str(self.subscription_id), str(self.subscriber_id), self.family,
+                 *sorted(str(pool) for pool in set(self.pool_ids)))
+        return sha256("\0".join(parts).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class AccessPools:
+    """Result of the network-owned pool selection (ff spec 14b)."""
+    site_ref: UUID
+    family: str
+    pool_ids: tuple[UUID, ...]
+    evidence_ref: str
+
+
+class AccessPoolRefused(ValueError):
+    """Typed refusal of the pool port, e.g. access.no_customer_pool,
+    access.nas_unknown, access.nas_without_site, access.nas_site_ambiguous,
+    access.wrong_tenant. Routed to support; never a cross-site fallback."""
+
+    def __init__(self, code: str, evidence_reference: str = ""):
+        super().__init__(code)
+        self.code = code
+        self.evidence_reference = evidence_reference
+
+
+class AccessPoolSelector(Protocol):
+    """Owned by the network side (projects-ff). Read only. Same input gives
+    the same pool set. Open: multi-NAS/site services (refused upstream) and
+    pool priority (until decided, id order is the contract)."""
+
+    def select_access_pools(self, *, tenant_id: UUID, nas_ref: str,
+                            family: str) -> AccessPools: ...
+
+
+@dataclass(frozen=True)
+class AccessRecord:
+    fingerprint: str
+    result: str | None = None
+
+
+class AccessLedger(Protocol):
+    """Sub's own durable dedupe record per access key (C-2). Adapter backs it
+    with the existing handoff idempotency storage, under the tenant.
+    begin() atomically inserts (key, fingerprint) if absent and returns the
+    stored record either way; complete() stores the owner result once."""
+
+    def begin(self, key: str, fingerprint: str) -> AccessRecord: ...
+    def complete(self, key: str, result: str) -> None: ...
 
 
 class HandoffOwners(Protocol):
@@ -151,6 +243,9 @@ class HandoffOwners(Protocol):
     """
 
     def snapshot(self, identity: ServiceIdentity) -> ServiceView: ...
+    # Maps to IPAM AllocateAddress (never AssignAddress) in a future adapter;
+    # key is identity.key("access"). Returns the assignment reference.
+    def request_access_assignment(self, key: str, request: AccessRequest) -> str: ...
     def request_readiness(self, view: ServiceView, *, key: str) -> str: ...
     def request_provisioning(self, view: ServiceView, *, key: str) -> str: ...
     def confirm_activation(self, view: ServiceView, *, key: str) -> str: ...
@@ -174,8 +269,12 @@ def _aware(value: datetime) -> None:
 
 
 class ServiceHandoff:
-    def __init__(self, owners: HandoffOwners):
+    def __init__(self, owners: HandoffOwners, *,
+                 access_pools: AccessPoolSelector | None = None,
+                 access_ledger: AccessLedger | None = None):
         self.owners = owners
+        self.access_pools = access_pools
+        self.access_ledger = access_ledger
 
     def advance(self, *, tenant_id: UUID, identity: ServiceIdentity,
                 now: datetime) -> HandoffOutcome:
@@ -210,6 +309,12 @@ class ServiceHandoff:
             raise HandoffRefused("wrong_coverage_identity")
         names = _DELIVERY_NAMES
         for index, item in enumerate(delivery):
+            if item is None:  # only access_assignment may be absent
+                if names[index] != "access_assignment":
+                    raise HandoffRefused("wrong_or_missing_evidence_identity")
+                if view.order_status != "IN_DELIVERY":
+                    raise HandoffRefused("activated_without_access_assignment")
+                return self._request_access(view)
             outcome = self._check(view, item, "delivery",
                                   allow_not_applicable=names[index] in _NA_ALLOWED)
             if outcome is not None:
@@ -288,6 +393,49 @@ class ServiceHandoff:
             return outcome
         ref = self.owners.accept_handoff(view, key=identity.key("accept"))
         return HandoffOutcome("accepted", ref)
+
+    def _request_access(self, view: ServiceView) -> HandoffOutcome:
+        identity = view.identity
+        # Refuse before any effect when an owner input is missing.
+        if view.subscription_id is None:
+            raise HandoffRefused("subscription_unknown")
+        if view.subscriber_id is None:
+            raise HandoffRefused("subscriber_unknown")
+        if not view.nas_reference:
+            raise HandoffRefused("access_nas_unknown")
+        if view.access_family not in ("ipv4", "ipv6"):
+            raise HandoffRefused("access_family_unknown")
+        if self.access_pools is None or self.access_ledger is None:
+            raise HandoffRefused("access_ports_unconfigured")
+        try:
+            pools = self.access_pools.select_access_pools(
+                tenant_id=identity.tenant_id, nas_ref=view.nas_reference,
+                family=view.access_family)
+        except AccessPoolRefused as refusal:
+            reason = ("no_access_pool_for_site" if refusal.code == "access.no_customer_pool"
+                      else refusal.code)
+            return self._support(view, reason,
+                                 refusal.evidence_reference or view.nas_reference, False)
+        if pools.family != view.access_family:
+            raise HandoffRefused("access_pools_wrong_family")
+        pool_ids = tuple(sorted(set(pools.pool_ids), key=str))
+        if not pool_ids:
+            # One support item, no cross-site fallback.
+            return self._support(view, "no_access_pool_for_site",
+                                 pools.evidence_ref or view.nas_reference, False)
+        request = AccessRequest(view.subscription_id, view.subscriber_id,
+                                view.access_family, pool_ids)
+        key = identity.key("access")
+        record = self.access_ledger.begin(key, request.fingerprint())
+        if record.fingerprint != request.fingerprint():
+            raise HandoffRefused("access_request_conflict")
+        if record.result is not None:
+            return HandoffOutcome("access_requested", record.result)
+        # A lost acknowledgement leaves result unset: the replay reaches IPAM
+        # AllocateAddress with the same key and content and gets the same row.
+        ref = self.owners.request_access_assignment(key, request)
+        self.access_ledger.complete(key, ref)
+        return HandoffOutcome("access_requested", ref)
 
     def _check(self, view: ServiceView, item: Evidence, stage: str,
                allow_not_applicable: bool = False) -> HandoffOutcome | None:

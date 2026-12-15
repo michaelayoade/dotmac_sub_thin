@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 
 from sub_thin.service_handoff import (
-    Coverage, Evidence, HandoffRefused, Progress, ServiceHandoff,
+    AccessPoolRefused, AccessPools, AccessRecord, AccessRequest, Coverage, Evidence, HandoffRefused, Progress, ServiceHandoff,
     ServiceIdentity, ServiceView,
 )
 
@@ -87,6 +87,22 @@ class Owners:
 
     def support(self, view, *, key, reason, evidence_reference, retryable):
         return self.write("support", view, key, (reason, evidence_reference, retryable))
+
+    # Access port: IPAM AllocateAddress semantics, idempotent per
+    # (subscription_id, family) with NO content fingerprint (C-2).
+    allocations = None
+
+    def request_access_assignment(self, key, request):
+        if self.allocations is None:
+            self.allocations = {}
+        self.calls.append(("access", key, request))
+        slot = (request.subscription_id, request.family)
+        if slot not in self.allocations:
+            self.allocations[slot] = f"address-{len(self.allocations) + 1}"
+        if self.lose_ack:
+            self.lose_ack = False
+            raise TimeoutError("allocation committed, acknowledgement lost")
+        return self.allocations[slot]
 
 
 def advance(owners, identity=IDENTITY, tenant_id=IDENTITY.tenant_id, now=NOW):
@@ -446,3 +462,168 @@ def test_blocked_readiness_with_unknown_actor_fails_closed():
     with pytest.raises(HandoffRefused, match="readiness_actor_unknown"):
         advance(owners)
     assert not owners.effects
+
+
+# --- access allocation request (PM15) ---------------------------------------
+SUB_ID, SUBSCRIBER_ID = UUID(int=50), UUID(int=51)
+POOL_A, POOL_B, POOL_C = UUID(int=61), UUID(int=62), UUID(int=63)
+
+
+class Ledger:
+    def __init__(self):
+        self.records = {}
+
+    def begin(self, key, fingerprint):
+        return self.records.setdefault(key, AccessRecord(fingerprint))
+
+    def complete(self, key, result):
+        self.records[key] = AccessRecord(self.records[key].fingerprint, result)
+
+
+class Pools:
+    def __init__(self, pool_ids=(POOL_B, POOL_A, POOL_C), refusal=None):
+        self.pool_ids, self.refusal, self.calls = pool_ids, refusal, []
+
+    def select_access_pools(self, *, tenant_id, nas_ref, family):
+        self.calls.append((tenant_id, nas_ref, family))
+        if self.refusal:
+            raise self.refusal
+        return AccessPools(UUID(int=70), family, tuple(self.pool_ids), "pools-evidence")
+
+
+def access_view(**changes):
+    base = dict(access_assignment=None, subscription_id=SUB_ID,
+                subscriber_id=SUBSCRIBER_ID, nas_reference="nas-1", access_family="ipv4")
+    base.update(changes)
+    return ready_view(**base)
+
+
+def access_advance(owners, pools=None, ledger=None):
+    return ServiceHandoff(owners, access_pools=pools or Pools(),
+                          access_ledger=ledger or Ledger()).advance(
+        tenant_id=IDENTITY.tenant_id, identity=IDENTITY, now=NOW)
+
+
+def allocations(owners):
+    return [c for c in owners.calls if c[0] == "access"]
+
+
+def test_first_request_issues_exactly_one_allocation_with_sorted_pools():
+    owners = Owners(access_view())
+    result = access_advance(owners)
+    assert result.status == "access_requested"
+    (call,) = allocations(owners)
+    assert call[1] == IDENTITY.key("access")
+    assert call[2].pool_ids == (POOL_A, POOL_B, POOL_C)
+    assert not owners.effects  # no readiness or other command yet
+
+
+def test_replay_after_lost_ack_issues_no_second_allocation_and_same_result():
+    owners, ledger = Owners(access_view()), Ledger()
+    owners.lose_ack = True
+    with pytest.raises(TimeoutError):
+        access_advance(owners, ledger=ledger)
+    replay = access_advance(owners, ledger=ledger)
+    assert len(owners.allocations) == 1
+    assert replay.reference == "address-1"
+    # Once stored, a further replay does not even reach the owner.
+    before = len(allocations(owners))
+    assert access_advance(owners, ledger=ledger).reference == "address-1"
+    assert len(allocations(owners)) == before
+
+
+def test_conflicting_content_under_same_key_is_refused_with_no_effect():
+    owners, ledger = Owners(access_view()), Ledger()
+    access_advance(owners, ledger=ledger)
+    before = len(allocations(owners))
+    with pytest.raises(HandoffRefused, match="access_request_conflict"):
+        access_advance(owners, pools=Pools((POOL_A, POOL_B)), ledger=ledger)
+    assert len(allocations(owners)) == before
+    owners.view = access_view(subscriber_id=UUID(int=99))
+    with pytest.raises(HandoffRefused, match="access_request_conflict"):
+        access_advance(owners, ledger=ledger)
+    assert len(allocations(owners)) == 1
+    assert not owners.effects
+
+
+def test_conflict_on_first_attempt_lost_ack_is_also_refused():
+    owners, ledger = Owners(access_view()), Ledger()
+    owners.lose_ack = True
+    with pytest.raises(TimeoutError):
+        access_advance(owners, ledger=ledger)
+    with pytest.raises(HandoffRefused, match="access_request_conflict"):
+        access_advance(owners, pools=Pools((POOL_A,)), ledger=ledger)
+    assert len(allocations(owners)) == 1
+
+
+@pytest.mark.parametrize("refusal", [None, AccessPoolRefused("access.no_customer_pool", "ev-1")])
+def test_no_pool_opens_exactly_one_support_item_and_never_allocates(refusal):
+    owners = Owners(access_view())
+    pools = Pools(pool_ids=(), refusal=refusal)
+    for _ in range(2):
+        result = access_advance(owners, pools=pools)
+        assert (result.status, result.reason) == ("support_required", "no_access_pool_for_site")
+    assert not allocations(owners)
+    assert [v[0][0] for v in owners.effects.values()] == ["support"]
+    assert next(iter(owners.effects.values()))[0][2][2] is False
+
+
+@pytest.mark.parametrize("field,match", [
+    ("subscription_id", "subscription_unknown"),
+    ("subscriber_id", "subscriber_unknown"),
+    ("nas_reference", "access_nas_unknown"),
+    ("access_family", "access_family_unknown"),
+])
+def test_missing_owner_input_refuses_before_any_effect(field, match):
+    owners = Owners(access_view(**{field: None}))
+    pools = Pools()
+    with pytest.raises(HandoffRefused, match=match):
+        access_advance(owners, pools=pools)
+    assert not allocations(owners) and not owners.effects and not pools.calls
+
+
+def test_unconfigured_access_ports_fail_closed():
+    owners = Owners(access_view())
+    with pytest.raises(HandoffRefused, match="access_ports_unconfigured"):
+        advance(owners)
+    assert not allocations(owners)
+
+
+def test_shuffled_pool_order_gives_identical_fingerprint_and_request():
+    a = AccessRequest(SUB_ID, SUBSCRIBER_ID, "ipv4", (POOL_A, POOL_B, POOL_C))
+    assert a.fingerprint() == sha256("\0".join(
+        [str(SUB_ID), str(SUBSCRIBER_ID), "ipv4", *map(str, (POOL_A, POOL_B, POOL_C))]
+    ).encode()).hexdigest()
+    first, second = Owners(access_view()), Owners(access_view())
+    ledger_1, ledger_2 = Ledger(), Ledger()
+    access_advance(first, pools=Pools((POOL_C, POOL_A, POOL_B)), ledger=ledger_1)
+    access_advance(second, pools=Pools((POOL_B, POOL_C, POOL_A, POOL_A)), ledger=ledger_2)
+    assert allocations(first)[0][2] == allocations(second)[0][2] == a
+    assert ledger_1.records == ledger_2.records
+    with pytest.raises(HandoffRefused):
+        AccessRequest(SUB_ID, SUBSCRIBER_ID, "ipv4", (POOL_B, POOL_A))
+
+
+@pytest.mark.parametrize("progress", [Progress.SUCCEEDED, Progress.PENDING])
+def test_no_request_when_access_assignment_exists(progress):
+    owners = Owners(access_view(access_assignment=evidence("access-1", progress)))
+    pools = Pools()
+    result = ServiceHandoff(owners, access_pools=pools, access_ledger=Ledger()).advance(
+        tenant_id=IDENTITY.tenant_id, identity=IDENTITY, now=NOW)
+    assert not allocations(owners) and not pools.calls
+    assert result.status == ("readiness_requested" if progress == Progress.SUCCEEDED
+                             else "waiting")
+
+
+def test_failed_access_assignment_goes_to_support_without_a_new_request():
+    owners = Owners(access_view(access_assignment=evidence("access-1", Progress.FAILED)))
+    assert access_advance(owners).status == "support_required"
+    assert not allocations(owners)
+
+
+def test_activated_order_without_access_assignment_refuses():
+    owners = Owners(access_view(order_status="ACTIVATED", readiness_reference="r-1",
+                                readiness_status="ACTIVATED"))
+    with pytest.raises(HandoffRefused, match="activated_without_access_assignment"):
+        access_advance(owners)
+    assert not allocations(owners)
