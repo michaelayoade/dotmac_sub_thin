@@ -177,6 +177,7 @@ def test_tagline_is_named_and_omitted_when_locked_contract_has_no_home():
     assert "tagline_not_in_pinned_contract" in result.warnings
     assert "Unreleased copy" not in result.html
     assert "portal-tagline" not in result.html
+    assert "tagline" not in source.read_keys
 
 
 @pytest.mark.parametrize("values", [{}, {"tagline": ""}, {"tagline": "   "}])
@@ -318,3 +319,14 @@ def test_fake_field_set_mirrors_released_brand_profiles_a1():
 def test_icon_is_read_from_released_icon_file_ref():
     source = Sources({"display_name": "N", "icon_file_ref": str(ICON)})
     assert f'href="/portal-preview/assets/{ICON}"' in render(source).html
+
+
+def test_released_a1_field_list_without_tagline_support_never_reads_tagline():
+    source = Sources({"display_name": "N", "primary_hex": "#206a07",
+                      "accent_hex": "#06b6d4", "logo_file_ref": str(LOGO),
+                      "icon_file_ref": str(ICON), "support_email": "care@isp.example"})
+    assert source.fields == frozenset(DISPLAY_FIELDS)  # no tagline support
+    result = render(source)  # no exception
+    assert source.read_keys <= RELEASED_FIELDS
+    assert "tagline" not in source.read_keys
+    assert "portal-tagline" not in result.html
