@@ -495,7 +495,7 @@ class Ledger:
 
     def abandon(self, key, fingerprint):
         record = self.records.get(key)
-        if record and record.fingerprint == fingerprint and record.result is None:
+        if record and record.fingerprint == fingerprint:
             del self.records[key]
 
 
@@ -560,6 +560,7 @@ def test_replay_after_lost_ack_reissues_identical_request_and_allocates_once():
     # assignment, the request is re-issued and IPAM returns the same row.
     assert access_advance(owners, ledger=ledger).reference == "address-1"
     assert len(owners.allocations) == 1
+    assert len(allocations(owners)) == 3
 
 
 def test_crash_between_begin_and_call_then_replay_allocates_once():
@@ -614,12 +615,21 @@ def test_ipam_refusal_abandons_opens_one_retryable_support_then_recovers(code):
     assert len(owners.allocations) == 1
 
 
-def test_abandon_does_not_apply_once_a_result_is_stored():
-    ledger = Ledger()
-    ledger.begin("k", "fp")
-    ledger.complete("k", "address-1")
-    ledger.abandon("k", "fp")
-    assert ledger.records["k"].result == "address-1"
+def test_abandon_applies_to_a_completed_record_after_release_then_recovers():
+    owners, ledger = Owners(access_view()), Ledger()
+    assert access_advance(owners, pools=Pools((POOL_A, POOL_B)), ledger=ledger).reference \
+        == "address-1"
+    assert ledger.records[ACCESS_KEY].result == "address-1"  # complete
+    owners.allocations.clear()  # address released while still IN_DELIVERY
+    owners.refuse_allocation = "pool_not_allocatable"  # re-issue is refused
+    result = access_advance(owners, pools=Pools((POOL_A, POOL_B)), ledger=ledger)
+    assert result.reason == "access_pool_not_allocatable"
+    assert ACCESS_KEY not in ledger.records  # abandon applied despite a stored result
+    owners.refuse_allocation = None  # pool set changes
+    result = access_advance(owners, pools=Pools((POOL_A, POOL_B, POOL_C)), ledger=ledger)
+    assert (result.status, result.reference) == ("access_requested", "address-1")
+    assert len(owners.allocations) == 1  # one active allocation
+    assert len(support_items(owners)) == 1
 
 
 def test_revision_change_between_read_and_call_allocates_nothing():

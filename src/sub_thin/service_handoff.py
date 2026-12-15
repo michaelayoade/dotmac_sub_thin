@@ -129,7 +129,9 @@ class ServiceView:
     # Inputs of the access (IP) allocation request. All four come from owners,
     # never from a request field; any None refuses (fail closed) when an
     # allocation is needed.
-    #   subscription_id: the released Subscriptions order/subscription link.
+    #   subscription_id: the service-instance id of option (d), minted by Sub
+    #     once at order open (PENDING MICHAEL'S DECISION; not a released
+    #     Subscriptions link, which only exists after activation).
     #     NEXT MISSING LINK: nothing supplies it today, and Subscriptions
     #     creates the subscription only after activation, later than this
     #     step. The id must come from an owner, not be minted by an adapter.
@@ -239,8 +241,10 @@ class AccessLedger(Protocol):
     begin() atomically inserts (key, fingerprint) if absent and returns the
     stored record either way. complete() stores the owner result (repeating
     the same result is allowed). abandon(key, fingerprint) is a compare-and-set
-    that deletes the record only while its fingerprint matches AND result is
-    None.
+    on the fingerprint ONLY (no result condition): it deletes the record when
+    the stored fingerprint matches. A stored result may be stale (the address
+    can be released while the order is still IN_DELIVERY and the re-issue then
+    refused), so the result must not block an abandon.
 
     REQUIRED: begin, the owner call and complete/abandon are serialised per
     key, so an abandon can never race an in-flight call with a disjoint pool
