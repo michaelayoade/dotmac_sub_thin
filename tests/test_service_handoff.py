@@ -341,10 +341,71 @@ def test_coverage_revocation_between_activation_and_acceptance_blocks_handoff():
     assert all(value[0][0] == "support" for value in owners.effects.values())
 
 
-@pytest.mark.parametrize("status", ["BLOCKED", "FAILED"])
-def test_failed_readiness_routes_actionable_support_without_provisioning(status):
-    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status=status))
+def test_failed_readiness_routes_actionable_support_without_provisioning():
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="FAILED"))
     result = advance(owners)
-    assert result.reason == "readiness_" + status.lower()
+    assert result.reason == "readiness_failed"
     assert result.status == "support_required"
     assert all(value[0][0] == "support" for value in owners.effects.values())
+
+
+def test_blocked_readiness_with_persisting_blocker_routes_support_not_a_retry():
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED",
+                              field_work=evidence("work-1", Progress.FAILED)))
+    result = advance(owners)
+    assert result.status == "support_required"
+    assert result.reason == "delivery_failed"
+    assert all(value[0][0] == "support" for value in owners.effects.values())
+
+
+def test_blocked_readiness_is_superseded_by_a_fresh_decision_once_blocker_clears():
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED"))
+    result = advance(owners)
+    assert result.status == "readiness_requested"
+    assert [value[0][0] for value in owners.effects.values()] == ["readiness"]
+    key = next(iter(owners.effects))
+    assert key.endswith(":readiness:decision-1")
+    assert advance(owners).reference == result.reference  # idempotent per blocked decision
+    assert len(owners.effects) == 1
+    # The new decision is authorized: the journey continues.
+    owners.view = replace(owners.view, readiness_reference="decision-2",
+                          readiness_status="ACTIVATION_REQUESTED")
+    assert advance(owners).status == "provisioning_requested"
+
+
+def test_a_second_blocked_decision_gets_its_own_retry_key():
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED"))
+    advance(owners)
+    owners.view = replace(owners.view, readiness_reference="decision-2",
+                          readiness_status="BLOCKED")
+    advance(owners)
+    assert len(owners.effects) == 2
+
+
+@pytest.mark.parametrize("field", [
+    "delivery_run", "delivery_plan", "activation_task", "field_work", "access_assignment",
+])
+def test_not_applicable_readiness_kind_is_honest_evidence_not_a_faked_success(field):
+    owners = Owners(ready_view(**{field: evidence("owner-na-ref", Progress.NOT_APPLICABLE)}))
+    result = advance(owners)
+    assert result.status == "readiness_requested"
+    assert [value[0][0] for value in owners.effects.values()] == ["readiness"]
+
+
+@pytest.mark.parametrize("field", ["equipment", "funding", "provisioning", "acceptance"])
+def test_not_applicable_is_refused_for_non_readiness_evidence(field):
+    changes = {field: evidence("owner-na-ref", Progress.NOT_APPLICABLE)}
+    if field == "provisioning":
+        view = ready_view(readiness_reference="decision-1",
+                          readiness_status="ACTIVATION_REQUESTED",
+                          provisioning_readiness_reference="decision-1", **changes)
+    elif field == "acceptance":
+        view = activated_view(subscription_reference="subscription-1",
+                              acceptance_subscription_reference="subscription-1",
+                              **changes)
+    else:
+        view = ready_view(**changes)
+    owners = Owners(view)
+    with pytest.raises(HandoffRefused, match="not_applicable_not_allowed"):
+        advance(owners)
+    assert not owners.effects

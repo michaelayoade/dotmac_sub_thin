@@ -55,6 +55,11 @@ class ServiceIdentity:
 class Progress(str, Enum):
     PENDING = "pending"
     SUCCEEDED = "succeeded"
+    # Owner-reported "this check does not apply" (e.g. no field work on a
+    # reconnect). Maps to Starter ReadinessCheckResult.NOT_APPLICABLE, so no
+    # evidence has to be faked as SUCCEEDED. Allowed only for the five
+    # readiness kinds, never for equipment, funding, provisioning, acceptance.
+    NOT_APPLICABLE = "not_applicable"
     RETRYABLE = "retryable"
     FAILED = "failed"
 
@@ -119,8 +124,11 @@ class HandoffOwners(Protocol):
     atomically revalidate the supplied view (CAS/lock or equivalent) before
     recording the effect; a concurrent cancellation/revocation must refuse.
     The adapter translates request_readiness to Starter DecideReadiness with
-    all five PASSED kinds: DELIVERY_RUN, DELIVERY_PLAN_BINDING, ACTIVATION_TASK,
-    FIELD_WORK, ACCESS_ASSIGNMENT. Confirmation uses ConfirmActivation only
+    all five kinds: DELIVERY_RUN, DELIVERY_PLAN_BINDING, ACTIVATION_TASK,
+    FIELD_WORK, ACCESS_ASSIGNMENT, each PASSED for SUCCEEDED evidence or
+    NOT_APPLICABLE for NOT_APPLICABLE evidence. When view.readiness_status is
+    BLOCKED the request is a fresh decision superseding the blocked one (the
+    order is still IN_DELIVERY), keyed by the blocked reference. Confirmation uses ConfirmActivation only
     after provisioning of that exact readiness decision has succeeded.
     Subscription creation delegates to Subscriptions after verified activation;
     it must never recreate an account or alter another service for that account.
@@ -177,8 +185,10 @@ class ServiceHandoff:
         coverage = view.coverage
         if coverage is not None and (coverage.identity != identity or not coverage.reference):
             raise HandoffRefused("wrong_coverage_identity")
-        for item in delivery:
-            outcome = self._check(view, item, "delivery")
+        for index, item in enumerate(delivery):
+            # equipment (last) is not a readiness kind: NOT_APPLICABLE is refused.
+            outcome = self._check(view, item, "delivery",
+                                  allow_not_applicable=index < len(delivery) - 1)
             if outcome is not None:
                 return outcome
         if coverage is None:
@@ -201,8 +211,18 @@ class ServiceHandoff:
             return HandoffOutcome("readiness_requested", ref)
         if not view.readiness_reference:
             raise HandoffRefused("empty_readiness_reference")
-        if view.readiness_status in {"BLOCKED", "FAILED"}:
-            return self._support(view, "readiness_" + view.readiness_status.lower(),
+        if view.readiness_status == "BLOCKED":
+            # Every delivery, coverage and funding check above passed in THIS
+            # snapshot, so the blocker has cleared (a persisting blocker would
+            # have returned support/waiting already). Starter allows a fresh
+            # decision while the order is IN_DELIVERY; key it by the blocked
+            # decision so it is neither the stale fixed key nor a new key per
+            # call, and a later BLOCKED decision gets its own retry.
+            ref = self.owners.request_readiness(
+                view, key=identity.key(f"readiness:{view.readiness_reference}"))
+            return HandoffOutcome("readiness_requested", ref, "readiness_blocked_cleared")
+        if view.readiness_status == "FAILED":
+            return self._support(view, "readiness_failed",
                                  view.readiness_reference, False)
         expected_readiness = ("ACTIVATED" if view.order_status == "ACTIVATED"
                               else "ACTIVATION_REQUESTED")
@@ -235,8 +255,13 @@ class ServiceHandoff:
         ref = self.owners.accept_handoff(view, key=identity.key("accept"))
         return HandoffOutcome("accepted", ref)
 
-    def _check(self, view: ServiceView, item: Evidence, stage: str) -> HandoffOutcome | None:
+    def _check(self, view: ServiceView, item: Evidence, stage: str,
+               allow_not_applicable: bool = False) -> HandoffOutcome | None:
         if item.progress == Progress.SUCCEEDED:
+            return None
+        if item.progress == Progress.NOT_APPLICABLE:
+            if not allow_not_applicable:
+                raise HandoffRefused(f"not_applicable_not_allowed:{stage}")
             return None
         if item.progress == Progress.PENDING:
             return HandoffOutcome("waiting", item.reference, f"{stage}_pending")
