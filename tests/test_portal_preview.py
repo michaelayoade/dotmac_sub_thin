@@ -5,7 +5,7 @@ import base64
 import hashlib
 
 import pytest
-from dotmac_brand_profiles import DISPLAY_FIELDS, ResolvedBrand
+from dotmac_brand_profiles import DISPLAY_FIELDS, IDENTITY_FIELDS, ResolvedBrand
 
 from sub_thin.portal_preview import (
     AssetUnavailable, BrandEvidence, ImageEvidence, PreviewRefused,
@@ -19,10 +19,19 @@ ICON = UUID(int=21)
 HOST = "portal-a.example"
 
 
+RELEASED_FIELDS = frozenset(DISPLAY_FIELDS) | frozenset(IDENTITY_FIELDS)
+# Keys a hostile or unreleased upstream might carry; the preview must ignore
+# them. Any OTHER key outside the released a1 field set is a fixture error.
+HOSTILE_OR_UNRELEASED = frozenset(
+    {"tagline", "semantic_success_color", "custom_css", "app_url"})
+
+
 class Sources:
     def __init__(self, values=None, *, tagline_supported=False):
         self.host = VerifiedHost(HOST, TENANT, True)
         self.values = values or {"display_name": "Synthetic Internet"}
+        unknown = set(self.values) - RELEASED_FIELDS - HOSTILE_OR_UNRELEASED
+        assert not unknown, f"fake field not in released brand-profiles a1: {sorted(unknown)}"
         self.brand_tenant = TENANT
         self.fields = frozenset(DISPLAY_FIELDS) | ({"tagline"} if tagline_supported else set())
         self.images = {
@@ -66,7 +75,7 @@ class Tags(HTMLParser):
 def test_native_page_uses_profile_and_published_colors_only():
     source = Sources({"display_name": "Synthetic Net", "primary_hex": "#206a07",
                       "accent_hex": "#06b6d4", "logo_file_ref": str(LOGO),
-                      "favicon_file_ref": str(ICON), "support_email": "care@isp.example",
+                      "icon_file_ref": str(ICON), "support_email": "care@isp.example",
                       "semantic_success_color": "#abcdef", "custom_css": "evil-css",
                       "app_url": "https://external.example"})
     result = render(source)
@@ -267,3 +276,15 @@ def test_overlong_tagline_is_refused_instead_of_rendered():
     source = Sources({"tagline": "x" * 256}, tagline_supported=True)
     with pytest.raises(PreviewRefused, match="invalid_brand_text"):
         render(source)
+
+
+def test_fake_field_set_mirrors_released_brand_profiles_a1():
+    # A fixture key outside the released a1 set (e.g. the old favicon_file_ref)
+    # fails at construction instead of silently hiding a preview/API mismatch.
+    with pytest.raises(AssertionError, match="not in released brand-profiles a1"):
+        Sources({"display_name": "N", "favicon_file_ref": str(ICON)})
+
+
+def test_icon_is_read_from_released_icon_file_ref():
+    source = Sources({"display_name": "N", "icon_file_ref": str(ICON)})
+    assert f'href="/portal-preview/assets/{ICON}"' in render(source).html

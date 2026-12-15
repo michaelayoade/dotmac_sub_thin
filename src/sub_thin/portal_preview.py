@@ -186,7 +186,7 @@ def render_portal_preview(
         return f"/portal-preview/assets/{file_id}"
 
     logo = image("logo_file_ref")
-    icon = image("favicon_file_ref")
+    icon = image("icon_file_ref")
     name = _text(brand, "display_name") or "Customer portal"
     tagline = ""
     if "tagline" in evidence.display_fields:
