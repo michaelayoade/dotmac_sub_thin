@@ -192,7 +192,9 @@ class AccessRequest:
         """The IPAM identity: sha256(subscription_id, family). IPAM dedupes on
         (tenant, subscription_id, family), so records with different digests
         belong to different allocations and must never be self-healed."""
-        return sha256(f"{self.subscription_id}\0{self.family}".encode()).hexdigest()
+        # Same canonical encoding as fingerprint(): NUL-joined, UTF-8.
+        return sha256("\0".join((str(self.subscription_id), self.family)).encode()
+                      ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -255,7 +257,7 @@ class AccessPoolSelector(Protocol):
 @dataclass(frozen=True)
 class AccessRecord:
     fingerprint: str
-    identity_digest: str
+    identity_digest: str | None  # None/missing (legacy row) never self-heals
     result: str | None = None
 
 
@@ -577,7 +579,12 @@ class ServiceHandoff:
         A differing identity_digest (another subscription_id) is NOT healed:
         the view shows no row for the new subscription while the old one may
         still hold an address, so a re-issue would allocate a second address
-        and orphan the first. It opens access_request_conflict. The same
+        and orphan the first. It opens access_request_conflict. A record with a
+        MISSING digest is treated the same: conflict, no replace, no owner call.
+        An identity-change conflict is deliberately NON-retryable support: it
+        is a real business event, not a transient fault. Serialising orders
+        across (tenant, identity_digest) waits on Michael's sequencing decision
+        (option d, service-instance id minted at order open). The same
         applies to any difference while an assignment is present, and when the
         replace loses to a concurrent writer. The normal entry only runs
         without an assignment; that guard is defensive."""

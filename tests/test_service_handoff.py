@@ -621,8 +621,18 @@ def test_subscription_id_change_with_no_row_opens_conflict_and_never_reissues():
         result = access_advance(owners, ledger=ledger)
         assert (result.status, result.reason) == ("support_required", "access_request_conflict")
     assert ledger.records == before  # not replaced
-    assert len(allocations(owners)) == 1 and len(owners.allocations) == 1  # no 2nd address
-    assert len(support_items(owners)) == 1
+    assert len(allocations(owners)) == 1 and len(owners.allocations) == 1  # no call, no 2nd
+    assert len(support_items(owners)) == 1 and support_items(owners)[0][2] is False
+
+
+def test_record_with_missing_digest_opens_conflict_without_replace_or_call():
+    owners, ledger = Owners(access_view()), Ledger()
+    ledger.records[ACCESS_KEY] = AccessRecord("legacy-fingerprint", None)
+    result = access_advance(owners, ledger=ledger)
+    assert result.reason == "access_request_conflict"
+    assert ledger.records[ACCESS_KEY].fingerprint == "legacy-fingerprint"
+    assert not allocations(owners)
+    assert support_items(owners)[0][2] is False  # non-retryable by design
 
 
 def test_subscriber_id_only_change_self_heals_and_reissues():
