@@ -26,12 +26,27 @@ HOSTILE_OR_UNRELEASED = frozenset(
     {"tagline", "semantic_success_color", "custom_css", "app_url"})
 
 
+class RecordingValues(dict):
+    """Records every key the preview asks the resolved brand for."""
+
+    def __init__(self, values, sink):
+        super().__init__(values)
+        self._sink = sink
+
+    def get(self, key, default=None):
+        self._sink.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self._sink.add(key)
+        return super().__getitem__(key)
+
+
 class Sources:
     def __init__(self, values=None, *, tagline_supported=False):
         self.host = VerifiedHost(HOST, TENANT, True)
         self.values = values or {"display_name": "Synthetic Internet"}
-        unknown = set(self.values) - RELEASED_FIELDS - HOSTILE_OR_UNRELEASED
-        assert not unknown, f"fake field not in released brand-profiles a1: {sorted(unknown)}"
+        self.read_keys = set()
         self.brand_tenant = TENANT
         self.fields = frozenset(DISPLAY_FIELDS) | ({"tagline"} if tagline_supported else set())
         self.images = {
@@ -46,8 +61,13 @@ class Sources:
 
     def read_brand(self, tenant_id):
         self.reads.append(("brand", tenant_id))
+        # Checked on every read, so tests that mutate source.values afterwards
+        # are covered too.
+        unknown = set(self.values) - RELEASED_FIELDS - HOSTILE_OR_UNRELEASED
+        assert not unknown, f"fake field not in released brand-profiles a1: {sorted(unknown)}"
         return BrandEvidence(self.brand_tenant, ResolvedBrand(
-            dict(self.values), {key: "platform" for key in self.values}, frozenset(),
+            RecordingValues(self.values, self.read_keys),
+            {key: "platform" for key in self.values}, frozenset(),
         ), frozenset(self.fields))
 
     def read_image(self, tenant_id, file_id):
@@ -278,11 +298,21 @@ def test_overlong_tagline_is_refused_instead_of_rendered():
         render(source)
 
 
+def test_every_key_the_preview_reads_is_a_released_a1_field():
+    source = Sources({"display_name": "N", "primary_hex": "#206a07", "accent_hex": "#06b6d4",
+                      "logo_file_ref": str(LOGO), "icon_file_ref": str(ICON),
+                      "support_email": "care@isp.example"}, tagline_supported=True)
+    render(source)
+    assert source.read_keys
+    # tagline is gated by display_fields and is not an a1 field.
+    assert source.read_keys - {"tagline"} <= RELEASED_FIELDS
+
+
 def test_fake_field_set_mirrors_released_brand_profiles_a1():
     # A fixture key outside the released a1 set (e.g. the old favicon_file_ref)
     # fails at construction instead of silently hiding a preview/API mismatch.
     with pytest.raises(AssertionError, match="not in released brand-profiles a1"):
-        Sources({"display_name": "N", "favicon_file_ref": str(ICON)})
+        render(Sources({"display_name": "N", "favicon_file_ref": str(ICON)}))
 
 
 def test_icon_is_read_from_released_icon_file_ref():
