@@ -21,7 +21,7 @@ def test_completion_fills_only_missing_fields() -> None:
         "support_phone": "",
         "is_active": True,
     }]
-    base = transform_brand_rows(rows, tenant_id=TENANT)
+    base = transform_brand_rows(rows, tenant_id=TENANT, change_revision="r1")
     plan = complete_platform_brand(
         base,
         rows,
@@ -39,10 +39,11 @@ def test_completion_fills_only_missing_fields() -> None:
             "portal_domain": "selfcare.example.io",
             "semantic_colors": {"positive": "#00aa00"},
         },
+        change_revision="r1",
     )
 
     item = plan.item
-    assert item.command_id.endswith("-completed-v1")
+    assert item.command_id.startswith("n3-brand-v2-")
     assert item.fields["display_name"] == "Resolved Name"
     assert item.fields["product_name"] == "Profile Product"
     assert item.fields["primary_hex"] == "#112233"
@@ -62,15 +63,37 @@ def test_completion_fills_only_missing_fields() -> None:
 
 
 def test_completion_creates_platform_item_when_extract_has_none() -> None:
-    base = transform_brand_rows([], tenant_id=TENANT)
+    base = transform_brand_rows([], tenant_id=TENANT, change_revision="r1")
     plan = complete_platform_brand(
         base,
         [],
         {"name": "Only Resolved", "primary_color": "#123456"},
+        change_revision="r1",
     )
     assert plan.item.source_id == "legacy-resolved-platform"
-    assert plan.item.profile_code == "only-resolved"
+    assert plan.item.profile_code.startswith("n3-")
     assert plan.item.fields["display_name"] == "Only Resolved"
     completed = plan.completed_report()
     assert completed.extracted == 1  # the resolved snapshot is the source record
     assert completed.reconciled
+
+
+def test_completion_revision_covers_fallback_changes_and_restoration() -> None:
+    base = transform_brand_rows([], tenant_id=TENANT)
+    plans = [complete_platform_brand(base, [], {"name": name}, change_revision=revision)
+             for name, revision in (("A", "r1"), ("B", "r2"), ("A", "r3"))]
+    assert len({p.item.command_id for p in plans}) == 3
+    assert len({p.item.profile_code for p in plans}) == 1
+    assert complete_platform_brand(base, [], {"name": "A"}, change_revision="r3").item == plans[-1].item
+
+
+def test_completion_requires_revision_and_consistent_imported_code() -> None:
+    import pytest
+
+    rows = [{"id": "one", "scope_type": "platform", "updated_at": "r1"}]
+    base = transform_brand_rows(rows, tenant_id=TENANT)
+    with pytest.raises(ValueError, match="revision"):
+        complete_platform_brand(base, rows, {}, change_revision=None)
+    with pytest.raises(ValueError, match="conflicts"):
+        complete_platform_brand(base, rows, {}, change_revision="r2",
+                                profile_codes={"one": "different-code"})

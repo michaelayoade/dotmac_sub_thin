@@ -117,7 +117,9 @@ integration gates remain. See [N4 design](N4-brand-consumer-design.md).
    - `scripts/extract_brand_profiles.py` (read-only transaction),
    - `scripts/fetch_resolved_brand.py` (read-only snapshot session),
    - record SHA-256 of both files; rerun
-     `scripts/brand_cutover.py ... --complete-from-resolved ...`.
+     `scripts/brand_cutover.py ... --complete-from-resolved ...
+     --change-revision REVIEWED-SNAPSHOT-REVISION`. Preserve that durable
+     revision for retries; a restored snapshot needs a new change revision.
 3. Review provenance field-by-field. Expected unresolved today:
    five semantic colors (`owned_by_published_token`) and `tagline`
    (`no_tenant_plane_home`). Each needs a named accepted disposition
@@ -131,7 +133,11 @@ integration gates remain. See [N4 design](N4-brand-consumer-design.md).
 5. Load with `scripts/load_brand_cutover.py` (dry-run default;
    `--execute` verifies role posture before any write, then applies
    inside one tenant-scoped transaction). Verify: row count,
-   command-id idempotent rerun, tenant isolation.
+   command-id idempotent rerun, tenant isolation. Supply the same
+   `--change-revision` used in planning. For previous imports, supply the
+   complete tenant-bound `--profile-codes` manifest and its expected digest;
+   see [loader revision and compatibility rules](N3-brand-profiles.md).
+   Serialize ingestion in source order; unseen stale revisions are unsupported.
 6. Shadow parity: Starter `resolve_for_tenant` vs legacy
    `resolve_brand` on every mapped field. Zero mismatch and zero
    starter-missing is the flip bar; rehearsal reached it only with
@@ -139,7 +145,9 @@ integration gates remain. See [N4 design](N4-brand-consumer-design.md).
 7. Rollback rehearsal before flip: caller-transaction rollback leaves
    the prior resolved brand unchanged (proven). Post-commit rollback =
    serve legacy resolution again; restore composed fields from the
-   recorded pre-completion snapshot under a fresh command ID.
+   recorded pre-completion snapshot under a new durable change revision.
+   Field clearing and retirement of duplicate profiles need upstream support;
+   the loader does not promise to undo those cases.
 8. Flip only inside the approved window. Exit evidence: extract and
    snapshot digests, totals, load IDs, parity table (field names),
    rollback rehearsal result, and register write with expected_version.

@@ -7,7 +7,7 @@ load plan inside one tenant-scoped transaction.
 
 Usage:
     python scripts/load_brand_cutover.py EXTRACT.json --tenant-id UUID \
-        [--complete-from-resolved RESOLVED.json] [--execute]
+        [--change-revision REVISION] [--complete-from-resolved RESOLVED.json] [--execute]
 """
 
 from __future__ import annotations
@@ -33,18 +33,32 @@ from sub_thin.cutover.brand_profiles import (  # noqa: E402
 
 
 def build_report(
-    extract: Path, *, tenant_id: str, resolved_path: Path | None
+    extract: Path, *, tenant_id: str, resolved_path: Path | None,
+    change_revision: str | None = None, profile_codes_path: Path | None = None,
 ) -> tuple[BrandCutoverReport, PlatformCompletionPlan | None]:
     rows = json.loads(extract.read_text(encoding="utf-8"))
     if not isinstance(rows, list):
         raise ValueError("extract must be a JSON array of rows")
-    report = transform_brand_rows(rows, tenant_id=UUID(tenant_id))
+    codes = None
+    if profile_codes_path is not None:
+        manifest = json.loads(profile_codes_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("tenant_id") != str(UUID(tenant_id)):
+            raise ValueError("profile code manifest must match the selected tenant")
+        codes = manifest.get("profile_codes")
+        if not isinstance(codes, dict):
+            raise ValueError("profile code manifest requires a profile_codes object")
+    report = transform_brand_rows(
+        rows, tenant_id=UUID(tenant_id), change_revision=change_revision,
+        profile_codes=codes,
+    )
     if resolved_path is None:
         return report, None
     resolved = json.loads(resolved_path.read_text(encoding="utf-8"))
     if not isinstance(resolved, dict):
         raise ValueError("resolved snapshot must be a JSON object")
-    plan = complete_platform_brand(report, rows, resolved)
+    plan = complete_platform_brand(
+        report, rows, resolved, change_revision=change_revision, profile_codes=codes
+    )
     return plan.completed_report(), plan
 
 
@@ -53,6 +67,9 @@ def main() -> int:
     parser.add_argument("extract", type=Path)
     parser.add_argument("--tenant-id", required=True)
     parser.add_argument("--complete-from-resolved", type=Path)
+    parser.add_argument("--change-revision", help="durable snapshot revision; required for completion")
+    parser.add_argument("--profile-codes", type=Path, help="tenant-bound imported source/code manifest")
+    parser.add_argument("--expected-profile-codes-sha256")
     parser.add_argument(
         "--execute", action="store_true",
         help="actually write (default: dry-run, no database touched)",
@@ -76,7 +93,12 @@ def main() -> int:
     digests = {"extract_sha256": _digest(args.extract)}
     if args.complete_from_resolved:
         digests["resolved_sha256"] = _digest(args.complete_from_resolved)
+    if args.profile_codes:
+        digests["profile_codes_sha256"] = _digest(args.profile_codes)
     if args.execute:
+        if args.profile_codes and args.expected_profile_codes_sha256 != digests["profile_codes_sha256"]:
+            print("load refused: profile code manifest digest mismatch or not supplied", file=sys.stderr)
+            return 2
         if args.expected_extract_sha256 != digests["extract_sha256"]:
             print("load refused: extract digest mismatch or not supplied", file=sys.stderr)
             return 2
@@ -91,20 +113,22 @@ def main() -> int:
             args.extract,
             tenant_id=args.tenant_id,
             resolved_path=args.complete_from_resolved,
+            change_revision=args.change_revision, profile_codes_path=args.profile_codes,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"load refused: {exc}", file=sys.stderr)
         return 2
 
     totals = report.to_dict()["totals"]
-    print(json.dumps({"mode": "execute" if args.execute else "dry-run", **digests, **totals}, sort_keys=True))
+    print(json.dumps({"mode": "execute" if args.execute else "dry-run",
+                      "change_revision": args.change_revision, **digests, **totals}, sort_keys=True))
     if plan is not None:
         print(json.dumps({
             "completion_unresolved": [
                 [r.field, r.disposition] for r in plan.unresolved
             ]
         }, sort_keys=True))
-    if not report.reconciled:
+    if not report.reconciled or report.row_rejected:
         return 1
     if not args.execute:
         print("dry-run: no database touched")

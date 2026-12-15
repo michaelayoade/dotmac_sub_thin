@@ -27,7 +27,7 @@ Starter `dotmac-brand-profiles==0.1.0a1` (`mod_brand`, TENANT plane).
 
 | Legacy | Starter | Note |
 |---|---|---|
-| brand_name | display_name (+ profile_code) | profile_code derivation = transform rule; null name = reject |
+| brand_name | display_name | profile_code is frozen from source identity, independently of the display name |
 | product_name, legal_name | same | direct |
 | primary_color / secondary_color | primary_hex / accent_hex | validated by dotmac-ui parser; invalid hex = reject |
 | logo_url / dark_logo_url / favicon_url | logo_file_ref / dark_logo_file_ref / icon_file_ref | URL->file-ref is NOT 1:1; external/data URLs become named rejects until files wave (S9) |
@@ -52,7 +52,7 @@ Starter `dotmac-brand-profiles==0.1.0a1` (`mod_brand`, TENANT plane).
 `scripts/brand_cutover.py` (extract JSON in, report JSON out; exit 0 iff
 reconciled). Proven on synthetic legacy-shaped fixtures: totals matched,
 rejects named (URL file-refs, semantic tones, tagline/portal_domain,
-metadata keys, bad hex, accent-without-primary, duplicate codes, bad
+metadata keys, bad hex, accent-without-primary, duplicate source ids, bad
 scopes). Managed legacy logo paths (`/branding/assets/{uuid}`) become
 bare UUID file refs; `/static/...` and external URLs reject. Database
 binding landed in `sub_thin.database`.
@@ -78,3 +78,49 @@ load into `mod_brand` on the shell -> totals: extracted = loaded +
 rejected, every reject named with its typed disposition -> shadow read
 parity on resolved brand values -> exceptions queue holds the rejects
 for manual disposition. No legacy writes anywhere in the harness.
+
+## Replay-safe loader revisions (PM15 source change)
+
+The loader now carries `LoadItem.change_revision`. Supply `--change-revision`
+with a durable, ordered snapshot/change identifier, or retain the source row's
+`updated_at` for table-only loads. Missing revisions are named row rejects;
+execution refuses any report containing rejected rows before writing. Resolved
+fallback completion requires an explicit snapshot revision because its inputs
+can change without changing the source table row. Preserve this revision when
+retrying; assign a fresh revision to every new change, including A → B → A.
+Do not use the content hash or a newly generated retry timestamp as a revision.
+
+Profile codes default to a tenant/source/scope identity digest, so display-name
+changes update the same module row. Command ids use a new `n3-brand-v2-`
+namespace and hash the tenant, source/scope, code, durable revision and mapped
+payload in canonical JSON order. This separates old a1 null-fingerprint keys,
+changes and restorations, while identical retries replay. Different mapped
+content at a reused revision cannot silently replay the old payload. This
+is not an idempotency-conflict guarantee from the pinned a1 module.
+
+For an already-imported profile, supply `--profile-codes codes.json` on every
+load, including renames. The reviewed manifest has the form:
+
+```json
+{"tenant_id":"00000000-0000-0000-0000-000000000001","profile_codes":{"legacy-source-id":"existing-imported-code"}}
+```
+
+The manifest must match the selected tenant, use valid codes and map source
+ids one-to-one, covering every source in the load. On execution its digest must also be supplied through
+`--expected-profile-codes-sha256`. Seed it from the actual prior import;
+never infer it from a renamed display name. This is an operator input, not a
+second brand store. Undeployed imports can use the identity-derived default.
+
+**Ordering limit:** ingestion must be serialized oldest to newest per tenant
+and source. The pinned public service has no expected-version parameter or
+source-revision comparison. An already-applied old command retries without
+changing current values, but a previously unseen stale revision can overwrite
+a newer one. The loader cannot enforce a high-water mark without additional
+module support or state. Concurrent ingestion and out-of-order delivery are
+not supported by this change. Clearing fields, retiring duplicate old profiles,
+domain routing, tagline, files and a traffic flip retain their existing gates.
+
+The four RT-3c/RT-3d/RT-3e expected failures are now unconditional regression
+assertions. Source includes rename, A → B → A, retry/version, tenant isolation,
+old-key/imported-code compatibility and missing-revision cases. These changes
+have only static diff inspection; hosted CI remains required.

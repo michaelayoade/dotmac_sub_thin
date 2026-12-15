@@ -14,6 +14,7 @@ not) and are counted separately.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -51,7 +52,6 @@ _KNOWN: Final = frozenset(
         "legal_address", "metadata", "is_active", "created_at", "updated_at",
     }
 )
-_SLUG_RE: Final = re.compile(r"[^a-z0-9]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,13 +86,14 @@ class LoadItem:
     profile_code: str
     fields: Mapping[str, Any]
     activate: bool
+    change_revision: str
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "source_id": self.source_id, "command_id": self.command_id,
             "scope_type": self.scope_type, "scope_id": self.scope_id,
             "profile_code": self.profile_code, "fields": dict(self.fields),
-            "activate": self.activate,
+            "activate": self.activate, "change_revision": self.change_revision,
         }
 
 
@@ -123,8 +124,43 @@ class BrandCutoverReport:
         }
 
 
-def _slug(value: str) -> str:
-    return _SLUG_RE.sub("-", value.strip().lower()).strip("-")[:120].strip("-")
+def _identity(tenant_id: str, source_id: str, scope_type: str, scope_id: str | None) -> str:
+    return hashlib.sha256(json.dumps(
+        [tenant_id, source_id, scope_type, scope_id], separators=(",", ":")
+    ).encode()).hexdigest()
+
+
+def _command_id(tenant_id: str, item: LoadItem) -> str:
+    # Include the payload as well as the durable event revision. a1 has no
+    # fingerprint, so revision reuse with changed content must not silently
+    # replay. A -> B -> A still requires distinct source change revisions.
+    payload = [tenant_id, item.source_id, item.scope_type, item.scope_id,
+               item.profile_code, item.change_revision, dict(item.fields)]
+    digest = hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()).hexdigest()
+    return f"n3-brand-v2-{digest}"
+
+
+def _revision(value: Any) -> str:
+    if (
+        not isinstance(value, (str, int))
+        or isinstance(value, bool)
+        or not str(value).strip()
+    ):
+        raise ValueError("a nonempty durable change revision is required")
+    return str(value).strip()
+
+
+def _profile_codes(mapping: Mapping[str, str] | None) -> dict[str, str]:
+    codes = dict(mapping or {})
+    if any(not isinstance(k, str) or not k.strip() or not isinstance(v, str)
+           or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,119}", v)
+           for k, v in codes.items()):
+        raise ValueError("profile code map requires source ids and valid profile codes")
+    if len(set(codes.values())) != len(codes):
+        raise ValueError("profile code map must be one-to-one")
+    return codes
 
 
 _MANAGED_BRANDING_PREFIX: Final = "/branding/assets/"
@@ -151,14 +187,23 @@ def _file_ref(value: str) -> str | None:
 
 
 def transform_brand_rows(
-    rows: Sequence[Mapping[str, Any]], *, tenant_id: UUID
+    rows: Sequence[Mapping[str, Any]], *, tenant_id: UUID,
+    change_revision: str | None = None,
+    profile_codes: Mapping[str, str] | None = None,
 ) -> BrandCutoverReport:
-    """Transform legacy brand rows into a load plan with a reject ledger."""
+    """Transform rows using a durable snapshot revision or each row's updated_at.
 
+    Callers serialize changes in source order. A restoration is a new revision,
+    while retries keep the same revision. Existing imports must supply their
+    frozen source/code map on every load; otherwise codes derive from identity.
+    """
+
+    codes = _profile_codes(profile_codes)
     loadable: list[LoadItem] = []
     rejects: list[Reject] = []
     row_rejected = 0
     seen_codes: dict[str, str] = {}
+    seen_sources: set[str] = set()
 
     for row in rows:
         source_id = str(row.get("id") or "<missing-id>")
@@ -167,6 +212,24 @@ def transform_brand_rows(
 
         def reject(field_: str, disposition: str, detail: str, value: Any = "") -> None:
             rejects.append(Reject(source_id, field_, disposition, detail, str(value)))
+
+        if not source_id.strip() or source_id == "<missing-id>" or source_id in seen_sources:
+            reject("id", "invalid_source_identity", "source id must be present and unique")
+            row_rejected += 1
+            continue
+        seen_sources.add(source_id)
+        if profile_codes is not None and source_id not in codes:
+            reject("profile_code", "missing_imported_code", "every source requires a frozen imported code when a map is supplied")
+            row_rejected += 1
+            continue
+        try:
+            revision = _revision(
+                change_revision if change_revision is not None else row.get("updated_at")
+            )
+        except ValueError as exc:
+            reject("updated_at", "missing_change_revision", str(exc))
+            row_rejected += 1
+            continue
 
         # Row-identity gate: mirror the legacy scope check constraint.
         if scope_type == "platform" and scope_id is not None:
@@ -243,9 +306,11 @@ def transform_brand_rows(
             continue
 
         name_source = str(row.get("brand_name") or row.get("product_name") or "")
-        code = _slug(name_source) or (
-            f"{scope_type}-profile" if scope_id is None else f"{scope_type}-{str(scope_id)[:8]}"
+        identity = _identity(
+            str(tenant_id), source_id, scope_type,
+            str(scope_id) if scope_id is not None else None,
         )
+        code = codes.get(source_id) or f"n3-{identity}"
         if code in seen_codes:
             reject("profile_code", "duplicate_profile_code",
                    f"collides with source row {seen_codes[code]} in this tenant", code)
@@ -254,15 +319,17 @@ def transform_brand_rows(
         seen_codes[code] = source_id
         fields.setdefault("display_name", name_source or code)
 
-        loadable.append(LoadItem(
+        item = LoadItem(
             source_id=source_id,
-            command_id=f"n3-brand-{source_id}",
+            command_id="",
             scope_type=scope_type,
             scope_id=str(scope_id) if scope_id is not None else None,
             profile_code=code,
             fields=fields,
             activate=bool(row.get("is_active", True)),
-        ))
+            change_revision=revision,
+        )
+        loadable.append(replace(item, command_id=_command_id(str(tenant_id), item)))
 
     report = BrandCutoverReport(
         tenant_id=str(tenant_id), loadable=tuple(loadable),
@@ -330,6 +397,7 @@ def complete_platform_brand(
     report: BrandCutoverReport,
     rows: Sequence[Mapping[str, Any]],
     legacy_resolved: Mapping[str, Any],
+    *, change_revision: str | None, profile_codes: Mapping[str, str] | None = None,
 ) -> PlatformCompletionPlan:
     """Complete one platform profile from a read-only legacy resolved brand.
 
@@ -343,14 +411,25 @@ def complete_platform_brand(
     to mutate the legacy source profile.
     """
 
+    revision = _revision(change_revision)
+    codes = _profile_codes(profile_codes)
+    if report.row_rejected:
+        raise ValueError("cannot complete a report containing rejected source rows")
     platform_items = [item for item in report.loadable if item.scope_type == "platform"]
     if len(platform_items) > 1:
         raise ValueError("platform completion requires at most one platform profile")
     base_item = platform_items[0] if platform_items else None
+    if (
+        base_item is not None
+        and codes.get(base_item.source_id, base_item.profile_code) != base_item.profile_code
+    ):
+        raise ValueError("completion profile code map conflicts with transformed code")
     synthetic = base_item is None
     rows_by_id = {str(row.get("id") or "<missing-id>"): row for row in rows}
     raw = rows_by_id.get(base_item.source_id, {}) if base_item else {}
     source_id = base_item.source_id if base_item else "legacy-resolved-platform"
+    if profile_codes is not None and source_id not in codes:
+        raise ValueError("completion requires a frozen imported code for its source")
     fields: dict[str, Any] = dict(base_item.fields) if base_item else {}
     provenance: list[FieldProvenance] = []
     unresolved: list[Reject] = []
@@ -467,23 +546,21 @@ def complete_platform_brand(
             )
 
     if base_item is not None:
-        command_id = base_item.command_id
-        if not command_id.endswith("-completed-v1"):
-            command_id = f"{command_id}-completed-v1"
-        item = replace(base_item, command_id=command_id, fields=fields)
+        item = replace(base_item, fields=fields, change_revision=revision)
     else:
-        name_source = str(
-            fields.get("display_name") or fields.get("product_name") or ""
-        )
         item = LoadItem(
             source_id=source_id,
-            command_id="n3-brand-legacy-resolved-platform-completed-v1",
+            command_id="",
             scope_type="platform",
             scope_id=None,
-            profile_code=_slug(name_source) or "platform-default",
+            profile_code=codes.get(source_id) or (
+                f"n3-{_identity(report.tenant_id, source_id, 'platform', None)}"
+            ),
             fields=fields,
             activate=True,
+            change_revision=revision,
         )
+    item = replace(item, command_id=_command_id(report.tenant_id, item))
 
     return PlatformCompletionPlan(
         base_report=report,
@@ -509,6 +586,11 @@ def apply_load_plan(session: Any, report: BrandCutoverReport) -> list[str]:
         activate_tenant_profile,
         upsert_tenant_profile,
     )
+
+    if not report.reconciled or report.row_rejected:
+        raise ValueError("load refused: unreconciled or rejected source rows")
+    for item in report.loadable:
+        _revision(item.change_revision)
 
     tenant = UUID(report.tenant_id)
     loaded: list[str] = []
