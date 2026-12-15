@@ -203,10 +203,11 @@ _LIMITATIONS = (
     "Release pins, service continuity, recovery rehearsal and 14-day clean window unverified.",
     "ADR-0038 reverse procedure versus forward-only deployment policy remains an owner decision.",
     "No table retirement, operational switch or deployment authorization is produced.",
-    "Multi-homed (dual-BNG) access for one active assignment is not supported by this evidence check; such an extract blocks.",
+    "Multi-homed (dual-BNG) access is not supported: an active subscription whose active assignments link to more than one NAS blocks; coverage is per subscription.",
     "Subscriber ownership uses supplied explicit mappings; subscriber existence is not independently verified.",
     "Several active assignments per subscription and family (secondaries) are legal in Starter and not flagged; only a second active primary IPv4, or several active IPv4 with no primary, is.",
     "Routed prefixes, gateways, address-derived assigned state and pool/site existence are not carried; those IPAM audit checks are not reproduced.",
+    "Duplicate-address detection normalises \"a\" and \"a/32\" to one IP, as Starter's bare() does, which is slightly stricter than the text-unique index.",
     "Only database constraints and queries.audit_consistency are re-checked. Command-only rules (pool/block family, block overlap, delegation prefix length, device reservations, release timestamps on active/released rows) are not, because imported rows bypass commands.",
     "Pool site_ref versus the serving NAS site (ff.md 14b selection rule) is not enforced here; network access coverage is per subscription, as uq_netaccess_projection_subject.",
 )
@@ -253,7 +254,7 @@ def _facts(row: object) -> dict[str, object]:
         if name in result:
             try:  # Starter stores pool cidrs normalised (strict=False).
                 value = result[name]
-                result[name] = str(ip_network(value.strip(), strict=False) if name == "cidr"
+                result[name] = str(ip_network(str(value).strip(), strict=False) if name == "cidr"
                                    else ip_address(_bare(value)))
             except ValueError:
                 pass  # Validation adds the blocker without exposing the value.
@@ -344,7 +345,7 @@ def _validate(side, extract, index, findings):
 
     def network(cidr):
         try:  # strict=False: create_pool/add_block normalise host bits.
-            return ip_network(cidr.strip(), strict=False)
+            return ip_network(str(cidr).strip(), strict=False)
         except ValueError:
             return None
 
@@ -498,7 +499,8 @@ def _relationships(side, extract, index, findings):
         else:
             if assignment.subscription_ref != link.subscription_ref:
                 fail("service_links", ref, "subscription_mismatch")
-            access.setdefault(assignment.subscription_ref, set()).add(link.nas_ref)
+            if assignment.is_active:  # a released row's old NAS is history, not coverage
+                access.setdefault(assignment.subscription_ref, set()).add(link.nas_ref)
         if not link.subscriber_ref.strip():
             fail("service_links", ref, "missing_subscriber")
         if address is None or address.pool_ref != link.pool_ref:

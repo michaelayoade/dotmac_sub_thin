@@ -305,10 +305,27 @@ def test_subscription_with_links_to_two_distinct_nas_is_blocked():
                    subscriber_ref="subscriber-2")
     two = replace(SOURCE, nas=SOURCE.nas + (nas,), service_links=SOURCE.service_links + (link,))
     matching_defect(two, "multiple_access_relationships")
-    # Negative control: a second link to the SAME nas_ref is one projection subject.
-    same = replace(SOURCE, service_links=SOURCE.service_links + (
-        replace(SOURCE.service_links[0], ref="link-3"),))
-    assert "multiple_access_relationships" not in codes(compare(same, source=same))
+    # Negative control: a second, non-duplicate link to the SAME nas_ref (on the
+    # secondary assignment) is still one projection subject.
+    sec = with_secondary()
+    again = replace(SOURCE.service_links[0], ref="link-3", assignment_ref="assignment-secondary")
+    same = replace(sec, service_links=sec.service_links + (again,))
+    assert compare(same, source=same).findings == ()
+
+
+def test_links_of_released_assignments_are_not_access_coverage():
+    # The service moved NAS: the released row keeps its old link to nas-2.
+    nas = replace(SOURCE.nas[0], ref="nas-2", access_server_ref="access-server-2")
+    old = replace(SOURCE.service_links[0], ref="link-old", assignment_ref="assignment-history",
+                  nas_ref="nas-2", subscriber_ref="subscriber-old")
+    moved = replace(SOURCE, nas=SOURCE.nas + (nas,),
+                    assignments=(SOURCE.assignments[0],
+                                 replace(SOURCE.assignments[1], subscription_ref="service-1")),
+                    service_links=SOURCE.service_links + (old,))
+    assert compare(moved, source=moved).findings == ()
+    # Only the released link remains: the active subscription is NOT covered.
+    bare = replace(moved, service_links=(old,))
+    matching_defect(bare, "missing_access_relationship")
 
 
 SECONDARY = (
@@ -330,9 +347,11 @@ def test_primary_plus_secondary_ipv4_for_one_subscription_is_legal():
     legal = with_secondary()
     assert compare(legal, source=legal).findings == ()
     assert any("secondaries" in item for item in compare().limitations)
+    free6 = IPv6Address("address-v6-free", TENANT, "2001:db8:1::11", "pool-v6")
     v6 = Assignment("assignment-v6", TENANT, "ipv6", True, False, "service-1", "subscriber-1",
-                    ipv6_address_ref="address-v6")
-    full = replace(legal, assignments=legal.assignments + (v6,))
+                    ipv6_address_ref="address-v6-free")
+    full = replace(legal, ipv6_addresses=legal.ipv6_addresses + (free6,),
+                   assignments=legal.assignments + (v6,))
     assert compare(full, source=full).findings == ()
 
 
