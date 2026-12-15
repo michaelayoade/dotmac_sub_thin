@@ -550,10 +550,14 @@ def test_active_holder_is_reused_and_not_changed(harness):
 
 def test_unexpected_returned_status_is_refused(harness):
     intake, store, _, _, _ = harness
-    _seed_existing(store, "SUSPENDED")
-    store.statuses[IDENTITY] = "CLOSED"  # a closed account returned un-reopened
+    _seed_existing(store, "ACTIVE")
+    # The double RETURNS CLOSED without reopening (a stored CLOSED would be
+    # reopened by the double, as Customers does).
+    store.force_status = "CLOSED"
     with pytest.raises(IntakeRefused, match="accepted_quote_customer_mismatch"):
         intake.deliver(DELIVERY, ACTOR, store)
+    assert store.rows["ledger"] == {}  # no receipt
+    assert store.audit == []  # no audit event
 
 
 def test_reopen_has_no_subscription_or_service_surface(harness):
