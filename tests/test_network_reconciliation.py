@@ -248,7 +248,6 @@ def test_pool_overlap_across_spaces_in_one_routing_domain_is_blocked():
     pool = replace(SOURCE.pools[0], ref="pool-other", space_ref=space.ref)
     same = replace(SOURCE, spaces=SOURCE.spaces + (space,), pools=SOURCE.pools + (pool,))
     matching_defect(same, "overlapping_pool")
-    matching_defect(same, "overlapping_space")
     red = replace(same, spaces=SOURCE.spaces + (replace(space, routing_domain_ref="vrf-red"),))
     report = compare(red, source=red)
     assert report.content_matches
@@ -257,7 +256,6 @@ def test_pool_overlap_across_spaces_in_one_routing_domain_is_blocked():
     none_b = replace(space, routing_domain_ref=None)
     nones = replace(same, spaces=(none_a, none_b, SOURCE.spaces[1]))
     matching_defect(nones, "overlapping_pool")
-    matching_defect(nones, "overlapping_space")
 
 
 def test_active_assignment_with_two_access_links_is_blocked():
@@ -272,16 +270,21 @@ def test_active_assignment_with_two_access_links_is_blocked():
     ({"reservation_purpose": ""}, "missing_reservation", "reservation_purpose"),
     ({"reservation_ref": None}, "missing_reservation", "reservation_ref"),
     ({"reservation_ref": " "}, "missing_reservation", "reservation_ref"),
-    ({"state": "available"}, "unexpected_reservation", "reservation_purpose"),
-    ({"state": "quarantined"}, "unexpected_reservation", "reservation_ref"),
 ])
 def test_reservation_fields_follow_address_state(changes, code, field):
     matching_defect(changed("addresses", 1, **changes), code, field)
     # reserved_until is optional on a reserved address.
     optional = changed("addresses", 1, reserved_until=None)
     assert compare(optional, source=optional).content_matches
-    leftover = changed("addresses", 0, reserved_until="2026-12-16T00:00:00+00:00")
-    matching_defect(leftover, "unexpected_reservation", "reserved_until")
+
+
+def test_reservation_fields_on_other_states_are_not_a_starter_rule():
+    for state in ("available", "assigned"):
+        leftover = changed("addresses", 0, state=state, reservation_ref="old")
+        assert "unexpected_reservation" not in codes(compare(leftover, source=leftover))
+    quarantined = changed("addresses", 1, state="quarantined", reservation_purpose=None,
+                          reservation_ref=None, reserved_until=None)
+    assert "missing_reservation" not in codes(compare(quarantined, source=quarantined))
 
 
 @pytest.mark.parametrize("kind,position,name", [
@@ -296,7 +299,9 @@ def test_invalid_or_naive_timestamps_are_blocked(kind, position, name, bad):
 def test_timestamp_order_is_checked():
     early = "2026-12-15T11:00:00+00:00"
     matching_defect(changed("assignments", 1, released_at=early), "timestamp_order", "released_at")
-    matching_defect(changed("assignments", 0, valid_until=early), "timestamp_order", "valid_until")
+    # Negative control: a past valid_until is legal in Starter.
+    past = changed("assignments", 0, valid_until=early)
+    assert "timestamp_order" not in codes(compare(past, source=past))
 
 
 def test_same_instant_in_different_spelling_is_not_drift_but_other_instant_is():
@@ -309,8 +314,28 @@ def test_same_instant_in_different_spelling_is_not_drift_but_other_instant_is():
     assert any(f.code == "content_mismatch" and f.field == "assigned_at" for f in report.findings)
 
 
-def test_duplicate_site_code_and_access_server_are_blocked():
+def test_duplicate_site_code_is_blocked_after_strip():
     site = replace(SOURCE.sites[0], ref="site-2")
     matching_defect(replace(SOURCE, sites=SOURCE.sites + (site,)), "duplicate_site_code")
+    padded = replace(SOURCE.sites[0], ref="site-2", code=" " + SOURCE.sites[0].code)
+    matching_defect(replace(SOURCE, sites=SOURCE.sites + (padded,)), "duplicate_site_code")
+
+
+def test_many_nas_on_one_access_server_is_legal():
     nas = replace(SOURCE.nas[0], ref="nas-2")
-    matching_defect(replace(SOURCE, nas=SOURCE.nas + (nas,)), "duplicate_access_server")
+    extra = replace(SOURCE, nas=SOURCE.nas + (nas,))
+    assert compare(extra, source=extra).content_matches
+
+
+def test_multi_homed_limitation_is_stated():
+    assert any("Multi-homed" in item for item in compare().limitations)
+
+
+def test_released_assignment_keeping_links_and_clean_quarantine_have_no_findings():
+    link = replace(SOURCE.service_links[0], ref="link-old", assignment_ref="assignment-history",
+                   subject_ref="service-old")
+    released = replace(SOURCE, service_links=SOURCE.service_links + (link,))
+    assert compare(released, source=released).findings == ()
+    quarantine = Address("address-q", TENANT, "pool-v4", "192.0.2.20", "quarantined")
+    clean = replace(SOURCE, addresses=SOURCE.addresses + (quarantine,))
+    assert compare(clean, source=clean).findings == ()

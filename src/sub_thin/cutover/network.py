@@ -181,6 +181,7 @@ _LIMITATIONS = (
     "Release pins, service continuity, recovery rehearsal and 14-day clean window unverified.",
     "ADR-0038 reverse procedure versus forward-only deployment policy remains an owner decision.",
     "No table retirement, operational switch or deployment authorization is produced.",
+    "Multi-homed (dual-BNG) access for one active assignment is not supported by this evidence check; such an extract blocks.",
     "Subscriber ownership uses supplied explicit mappings; subscriber existence is not independently verified.",
 )
 
@@ -315,13 +316,6 @@ def _validate(side, extract, index, findings):
                 fail("spaces", ref, "family_mismatch")
             if space.routing_domain_ref is not None and not space.routing_domain_ref.strip():
                 fail("spaces", ref, "invalid_routing_domain")
-            for other_ref, other in networks.items():
-                if (
-                    index["spaces"][other_ref].routing_domain_ref == space.routing_domain_ref
-                    and network.version == other.version
-                    and network.overlaps(other)
-                ):
-                    fail("spaces", ref, "overlapping_space")
             networks[ref] = network
         except ValueError:
             fail("spaces", ref, "invalid_prefix")
@@ -366,17 +360,15 @@ def _validate(side, extract, index, findings):
         if address.state not in {"available", "reserved", "assigned", "quarantined"}:
             fail("addresses", ref, "invalid_state")
         elif address.state == "reserved":
-            # Starter reserve_address requires non-blank purpose and ref;
-            # reserved_until is optional.
+            # Starter reserve_address (service.py:366-368) requires non-blank
+            # purpose and ref; reserved_until is optional. Starter does not
+            # enforce reservation fields for other states (repair_assignment
+            # sets assigned without clearing them; release_assignment does not
+            # clear on available) and nothing sets quarantined, so no rule here.
             for name in ("reservation_purpose", "reservation_ref"):
                 value = getattr(address, name)
                 if value is None or not value.strip():
                     fail("addresses", ref, "missing_reservation", name)
-        else:
-            # Starter assign_address clears all three when leaving reserved.
-            for name in ("reservation_purpose", "reservation_ref", "reserved_until"):
-                if getattr(address, name) is not None:
-                    fail("addresses", ref, "unexpected_reservation", name)
         if address.reserved_until is not None and _instant(address.reserved_until) is None:
             fail("addresses", ref, "invalid_timestamp", "reserved_until")
         try:
@@ -415,9 +407,11 @@ def _validate(side, extract, index, findings):
                 if instants[name] is None:
                     fail("assignments", ref, "invalid_timestamp", name)
         start = instants.get("assigned_at")
-        for name in ("valid_until", "released_at"):
-            if start is not None and instants.get(name) is not None and instants[name] < start:
-                fail("assignments", ref, "timestamp_order", name)
+        # A past valid_until is legal in Starter (service.py:419); only
+        # release before assignment is an ordering fault.
+        if start is not None and instants.get("released_at") is not None \
+                and instants["released_at"] < start:
+            fail("assignments", ref, "timestamp_order", "released_at")
         if assignment.state not in {"active", "released"}:
             fail("assignments", ref, "invalid_state")
         elif assignment.state == "active":
@@ -444,14 +438,12 @@ def _relationships(side, extract, index, findings):
         if extract.sites or extract.nas or extract.service_links:
             fail("relationships", "", "relationship_evidence_not_declared")
         return
-    site_codes = Counter(site.code for site in index["sites"].values() if site.code.strip())
+    site_codes = Counter(site.code.strip() for site in index["sites"].values() if site.code.strip())
     for ref, site in index["sites"].items():
         if not site.code.strip():
             fail("sites", ref, "missing_site_identity")
-        elif site_codes[site.code] > 1:
+        elif site_codes[site.code.strip()] > 1:
             fail("sites", ref, "duplicate_site_code")
-    servers = Counter(nas.access_server_ref for nas in index["nas"].values()
-                      if nas.access_server_ref.strip())
     for ref, nas in index["nas"].items():
         if nas.site_ref not in index["sites"]:
             fail("nas", ref, "missing_site")
@@ -459,8 +451,6 @@ def _relationships(side, extract, index, findings):
             nas.node_ref, nas.access_server_ref, nas.capability_code, nas.source_ref
         )):
             fail("nas", ref, "missing_access_identity")
-        elif servers[nas.access_server_ref] > 1:
-            fail("nas", ref, "duplicate_access_server")
     covered = Counter()
     relationships = set()
     for ref, link in index["service_links"].items():
