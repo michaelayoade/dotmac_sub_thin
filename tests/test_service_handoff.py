@@ -360,7 +360,8 @@ def test_blocked_readiness_with_persisting_blocker_routes_support_not_a_retry():
 
 
 def test_blocked_readiness_is_superseded_by_a_fresh_decision_once_blocker_clears():
-    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED"))
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED",
+                              readiness_decided_by_handoff=False))
     result = advance(owners)
     assert result.status == "readiness_requested"
     assert [value[0][0] for value in owners.effects.values()] == ["readiness"]
@@ -376,7 +377,8 @@ def test_blocked_readiness_is_superseded_by_a_fresh_decision_once_blocker_clears
 
 
 def test_a_second_blocked_decision_gets_its_own_retry_key():
-    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED"))
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED",
+                              readiness_decided_by_handoff=False))
     advance(owners)
     owners.view = replace(owners.view, readiness_reference="decision-2",
                           readiness_status="BLOCKED")
@@ -414,7 +416,8 @@ def test_not_applicable_is_refused_for_non_readiness_evidence(field):
 
 
 def test_own_blocked_readiness_despite_passing_evidence_opens_one_support_not_a_chain():
-    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED"))
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED",
+                              readiness_decided_by_handoff=False))
     assert advance(owners).status == "readiness_requested"  # foreign BLOCKED: one retry
     owners.view = replace(owners.view, readiness_reference="decision-2",
                           readiness_status="BLOCKED", readiness_decided_by_handoff=True)
@@ -433,5 +436,13 @@ def test_blocked_readiness_on_an_activated_order_issues_no_command():
     owners = Owners(ready_view(order_status="ACTIVATED", readiness_reference="readiness-1",
                               readiness_status="BLOCKED"))
     with pytest.raises(HandoffRefused, match="blocked_readiness_requires_in_delivery"):
+        advance(owners)
+    assert not owners.effects
+
+
+def test_blocked_readiness_with_unknown_actor_fails_closed():
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED"))
+    assert owners.view.readiness_decided_by_handoff is None
+    with pytest.raises(HandoffRefused, match="readiness_actor_unknown"):
         advance(owners)
     assert not owners.effects

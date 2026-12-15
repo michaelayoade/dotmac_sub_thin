@@ -110,8 +110,15 @@ class ServiceView:
     acceptance: Evidence | None = None
     acceptance_subscription_reference: str | None = None
     # Set by the adapter from the released latest_readiness().actor: True when
-    # the latest readiness decision was made by this handoff's own actor.
-    readiness_decided_by_handoff: bool = False
+    # the latest readiness decision was made by this handoff's own actor,
+    # False when made by anyone else. None (unset) FAILS CLOSED on a BLOCKED
+    # decision (readiness_actor_unknown). Adapter conditions:
+    #   1. the handoff uses its own actor string, which no other writer or
+    #      human shares;
+    #   2. the comparison uses the same normalised value Starter stores;
+    #   3. the adapter leaves decided_at empty, so Starter orders decisions by
+    #      its own clock.
+    readiness_decided_by_handoff: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +237,8 @@ class ServiceHandoff:
         if view.readiness_status == "BLOCKED":
             if view.order_status != "IN_DELIVERY":
                 raise HandoffRefused("blocked_readiness_requires_in_delivery")
+            if view.readiness_decided_by_handoff is None:
+                raise HandoffRefused("readiness_actor_unknown")
             if view.readiness_decided_by_handoff:
                 # Our own request came back BLOCKED although every check
                 # passed: a contract break, not a clearing blocker. Open one
