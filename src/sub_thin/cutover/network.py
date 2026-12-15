@@ -2,11 +2,16 @@
 
 Extractors must use explicit legacy-to-canonical identity mappings, never
 labels. These values are an evidence projection, not replacement IPAM APIs.
-Contract basis: Starter 7a133895, dotmac_ipam.contracts {AddressSpace,Pool,
-Address,Assignment}Snapshot; network_inventory {Site,Node}Snapshot; and
-network_access RegisterNasAttachment. Pins/publication are NOT verified here.
-NAS/site/subscriber links are product-owned supplemental extract evidence:
-IPAM does not promise those relationships. Do not fabricate missing links.
+Contract basis: dotmac-ipam-v0.2.0a1 (72e62c67): dotmac_ipam.contracts
+{Pool,Block,Address,Assignment}Snapshot and dotmac_ipam.models (IpPool,
+IpBlock, IPv4Address, IPv6Address, IPAssignment and their constraints). IPAM
+has no address space, routing domain or address state. The Site and Nas parts
+cite dotmac-network-inventory-v0.1.0a1 (SiteSnapshot.code) and
+dotmac-network-access-v0.1.0a1 (RegisterNasAttachment); Nas.site_ref/node_ref
+are supplemental links those tags do not promise (UNVERIFIED). Pins/publication
+are NOT verified here. NAS/site/subscriber links are product-owned
+supplemental extract evidence: IPAM does not promise those relationships. Do
+not fabricate missing links.
 """
 
 from __future__ import annotations
@@ -18,33 +23,45 @@ from ipaddress import ip_address, ip_network
 
 
 @dataclass(frozen=True)
-class Space:
-    ref: str
-    tenant_id: str
-    family: str
-    prefix: str
-    routing_domain_ref: str | None
-
-
-@dataclass(frozen=True)
 class Pool:
     ref: str
     tenant_id: str
-    space_ref: str
-    prefix: str
-    allocation_prefix_length: int
-    purpose: str
+    ip_version: str  # "ipv4" | "ipv6"
+    cidr: str
+    purpose: str  # customer | infrastructure | management
+    is_active: bool
+    site_ref: str | None = None  # opaque inventory site; required for customer
+    delegation_prefix_length: int | None = None
 
 
 @dataclass(frozen=True)
-class Address:
+class Block:
     ref: str
     tenant_id: str
     pool_ref: str
+    cidr: str
+    is_active: bool
+
+
+@dataclass(frozen=True)
+class IPv4Address:
+    ref: str
+    tenant_id: str
     address: str
-    state: str
-    reservation_purpose: str | None = None
-    reservation_ref: str | None = None
+    pool_ref: str | None = None
+    is_reserved: bool = False
+    allocation_type: str | None = None
+    device_ref: str | None = None
+    reserved_until: str | None = None
+
+
+@dataclass(frozen=True)
+class IPv6Address:
+    ref: str
+    tenant_id: str
+    address: str
+    pool_ref: str | None = None
+    is_reserved: bool = False
     reserved_until: str | None = None
 
 
@@ -52,13 +69,13 @@ class Address:
 class Assignment:
     ref: str
     tenant_id: str
-    address_ref: str
-    subject_ref: str
-    assignment_kind: str
-    source_ref: str
-    state: str
-    assigned_at: str
-    valid_until: str | None = None
+    ip_version: str
+    is_active: bool
+    is_primary: bool = False
+    subscription_ref: str | None = None
+    subscriber_ref: str | None = None
+    ipv4_address_ref: str | None = None
+    ipv6_address_ref: str | None = None
     released_at: str | None = None
     release_reason: str | None = None
 
@@ -89,7 +106,7 @@ class ServiceLink:
     pool_ref: str
     nas_ref: str
     site_ref: str
-    subject_ref: str
+    subscription_ref: str
     subscriber_ref: str
 
 
@@ -99,9 +116,10 @@ class NetworkExtract:
     evidence_ref: str
     captured_at: datetime
     complete: bool
-    spaces: tuple[Space, ...]
     pools: tuple[Pool, ...]
-    addresses: tuple[Address, ...]
+    blocks: tuple[Block, ...]
+    ipv4_addresses: tuple[IPv4Address, ...]
+    ipv6_addresses: tuple[IPv6Address, ...]
     assignments: tuple[Assignment, ...]
     # False means W2 relationships are UNPROVEN, not a vacuous pass.
     relationships_supported: bool = False
@@ -175,14 +193,23 @@ class NetworkReport:
         }
 
 
-_KINDS = ("spaces", "pools", "addresses", "assignments", "sites", "nas", "service_links")
+_KINDS = ("pools", "blocks", "ipv4_addresses", "ipv6_addresses", "assignments",
+          "sites", "nas", "service_links")
+_FAMILIES = ("ipv4", "ipv6")
+_PURPOSES = ("customer", "infrastructure", "management")  # ck_ip_pools_purpose
+_ALLOCATION_TYPES = (None, "management", "wan", "static", "device")
 _LIMITATIONS = (
     "Offline supplied evidence only; no proof of extract authenticity or live writer absence.",
     "Release pins, service continuity, recovery rehearsal and 14-day clean window unverified.",
     "ADR-0038 reverse procedure versus forward-only deployment policy remains an owner decision.",
     "No table retirement, operational switch or deployment authorization is produced.",
-    "Multi-homed (dual-BNG) access for one active assignment is not supported by this evidence check; such an extract blocks.",
+    "Multi-homed (dual-BNG) access is not supported: an active subscription whose active assignments link to more than one NAS blocks; coverage is per subscription.",
     "Subscriber ownership uses supplied explicit mappings; subscriber existence is not independently verified.",
+    "Several active assignments per subscription and family (secondaries) are legal in Starter and not flagged; only a second active primary IPv4, or several active IPv4 with no primary, is.",
+    "Routed prefixes, gateways, address-derived assigned state and pool/site existence are not carried; those IPAM audit checks are not reproduced.",
+    "Duplicate-address detection normalises \"a\" and \"a/32\" to one IP, as Starter's bare() does, which is slightly stricter than the text-unique index.",
+    "Only database constraints and queries.audit_consistency are re-checked. Command-only rules (pool/block family, block overlap, delegation prefix length, device reservations, release timestamps on active/released rows) are not, because imported rows bypass commands.",
+    "Pool site_ref versus the serving NAS site (ff.md 14b selection rule) is not enforced here; network access coverage is per subscription, as uq_netaccess_projection_subject.",
 )
 
 
@@ -194,7 +221,14 @@ def _fresh(value: datetime, as_of: datetime, maximum_age: timedelta) -> bool:
     )
 
 
-_TIMESTAMPS = ("assigned_at", "valid_until", "released_at", "reserved_until")
+_TIMESTAMPS = ("released_at", "reserved_until")
+
+
+def _bare(value: object) -> str:
+    """Strip whitespace and a stored /32 or /128 host suffix (_common.bare)."""
+    text = str(value or "").strip()
+    host, sep, length = text.partition("/")
+    return host if sep and length in ("32", "128") else text
 
 
 def _instant(value: object) -> datetime | None:
@@ -216,11 +250,12 @@ def _facts(row: object) -> dict[str, object]:
         instant = _instant(result.get(name))
         if instant is not None:
             result[name] = instant.isoformat()  # Same instant, same fact.
-    for name in ("prefix", "address"):
+    for name in ("cidr", "address"):
         if name in result:
-            try:
-                parser = ip_network if name == "prefix" else ip_address
-                result[name] = str(parser(result[name]))
+            try:  # Starter stores pool cidrs normalised (strict=False).
+                value = result[name]
+                result[name] = str(ip_network(str(value).strip(), strict=False) if name == "cidr"
+                                   else ip_address(_bare(value)))
             except ValueError:
                 pass  # Validation adds the blocker without exposing the value.
     return result
@@ -308,125 +343,124 @@ def _validate(side, extract, index, findings):
     def fail(kind, ref, code, field=""):
         findings.append(Finding(side, kind, ref, code, field))
 
-    networks = {}
-    for ref, space in index["spaces"].items():
-        try:
-            network = ip_network(space.prefix)
-            if space.family != f"ipv{network.version}":
-                fail("spaces", ref, "family_mismatch")
-            if space.routing_domain_ref is not None and not space.routing_domain_ref.strip():
-                fail("spaces", ref, "invalid_routing_domain")
-            networks[ref] = network
+    def network(cidr):
+        try:  # strict=False: create_pool/add_block normalise host bits.
+            return ip_network(str(cidr).strip(), strict=False)
         except ValueError:
-            fail("spaces", ref, "invalid_prefix")
+            return None
+
+    pools = index["pools"]
     pool_networks = {}
-
-    def domain(pool):
-        # None is one routing domain, as in the duplicate-address key. A pool
-        # with a missing space can only be compared with its own space_ref.
-        space = index["spaces"].get(pool.space_ref)
-        return ("domain", space.routing_domain_ref) if space else ("space", pool.space_ref)
-
-    for ref, pool in index["pools"].items():
-        if pool.space_ref not in index["spaces"]:
-            fail("pools", ref, "missing_space")
-        try:
-            network = ip_network(pool.prefix)
-            parent = networks.get(pool.space_ref)
-            if parent is not None:
-                if network.version != parent.version:
-                    fail("pools", ref, "family_mismatch")
-                elif not network.subnet_of(parent):
-                    fail("pools", ref, "outside_space")
-            if not network.prefixlen <= pool.allocation_prefix_length <= network.max_prefixlen:
-                fail("pools", ref, "invalid_allocation_prefix_length")
-            if not pool.purpose.strip():
-                fail("pools", ref, "missing_purpose")
-            for other_ref, other in pool_networks.items():
-                if (
-                    domain(index["pools"][other_ref]) == domain(pool)
-                    and network.version == other.version
-                    and network.overlaps(other)
-                ):
-                    fail("pools", ref, "overlapping_pool")
-            pool_networks[ref] = network
-        except ValueError:
+    for ref, pool in pools.items():
+        if pool.ip_version not in _FAMILIES:
+            fail("pools", ref, "invalid_version")  # ck_ip_pools_version
+        if pool.purpose not in _PURPOSES:
+            fail("pools", ref, "invalid_purpose")  # ck_ip_pools_purpose
+        elif pool.purpose == "customer" and not (pool.site_ref or "").strip():
+            fail("pools", ref, "customer_pool_missing_site")  # ck_ip_pools_customer_site
+        net = network(pool.cidr)
+        if net is None:
             fail("pools", ref, "invalid_prefix")
-    seen_addresses = {}
-    for ref, address in index["addresses"].items():
-        pool = index["pools"].get(address.pool_ref)
-        if pool is None:
-            fail("addresses", ref, "missing_pool")
-        if address.state not in {"available", "reserved", "assigned", "quarantined"}:
-            fail("addresses", ref, "invalid_state")
-        elif address.state == "reserved":
-            # Starter reserve_address (service.py:366-368) requires non-blank
-            # purpose and ref; reserved_until is optional. Starter does not
-            # enforce reservation fields for other states (repair_assignment
-            # sets assigned without clearing them; release_assignment does not
-            # clear on available) and nothing sets quarantined, so no rule here.
-            for name in ("reservation_purpose", "reservation_ref"):
-                value = getattr(address, name)
-                if value is None or not value.strip():
-                    fail("addresses", ref, "missing_reservation", name)
-        if address.reserved_until is not None and _instant(address.reserved_until) is None:
-            fail("addresses", ref, "invalid_timestamp", "reserved_until")
-        try:
-            value = ip_address(address.address)
+            continue
+        pool_networks[ref] = net
+    # Starter forbids overlap between ACTIVE pools of one family, tenant-wide
+    # (pools.py:108-118); it has no routing domain, so none is modelled here.
+    live = [(ref, net) for ref, net in pool_networks.items() if pools[ref].is_active]
+    for i, (ref, net) in enumerate(live):
+        for other_ref, other in live[i + 1:]:
+            if (pools[ref].ip_version == pools[other_ref].ip_version
+                    and net.version == other.version and net.overlaps(other)):
+                fail("pools", ref, "overlapping_pool")
+                fail("pools", other_ref, "overlapping_pool")
+    block_networks = {}
+    for ref, block in index["blocks"].items():
+        if block.pool_ref not in pools:
+            fail("blocks", ref, "missing_pool")
+        net = network(block.cidr)
+        if net is None:
+            fail("blocks", ref, "invalid_prefix")
+            continue
+        block_networks[ref] = net
+
+    def contains(pool_ref, value):
+        # Active blocks first; the pool cidr only when it defines none
+        # (_common.pool_networks / pool_contains).
+        nets = [block_networks[ref] for ref, block in index["blocks"].items()
+                if block.pool_ref == pool_ref and block.is_active and ref in block_networks]
+        nets = nets or ([pool_networks[pool_ref]] if pool_ref in pool_networks else [])
+        return any(value.version == net.version and value in net for net in nets)
+
+    for kind, family in (("ipv4_addresses", "ipv4"), ("ipv6_addresses", "ipv6")):
+        seen = set()  # uq_ipv4_addresses_address / uq_ipv6_addresses_address
+        for ref, address in index[kind].items():
+            if address.pool_ref is not None and address.pool_ref not in pools:
+                fail(kind, ref, "missing_pool")
+            if address.reserved_until is not None and _instant(address.reserved_until) is None:
+                fail(kind, ref, "invalid_timestamp", "reserved_until")
+            if family == "ipv4":
+                if address.allocation_type not in _ALLOCATION_TYPES:
+                    fail(kind, ref, "invalid_allocation_type")  # ck_ipv4_addresses_allocation_type
+            try:
+                value = ip_address(_bare(address.address))
+            except ValueError:
+                fail(kind, ref, "invalid_address")
+                continue
             if getattr(value, "scope_id", None) is not None:
-                fail("addresses", ref, "scoped_address_unsupported")
-            network = pool_networks.get(address.pool_ref)
-            if network is not None:
-                if value.version != network.version:
-                    fail("addresses", ref, "family_mismatch")
-                elif value not in network:
-                    fail("addresses", ref, "outside_pool")
-            space = index["spaces"].get(pool.space_ref) if pool else None
-            if space is not None:
-                # Separate spaces in one VRF do not excuse duplicate actual
-                # addresses. Other VRFs and tenants remain independent.
-                key = (space.routing_domain_ref, value.version, str(value))
-                if key in seen_addresses:
-                    fail("addresses", ref, "duplicate_address_in_routing_domain")
-                seen_addresses[key] = ref
-        except ValueError:
-            fail("addresses", ref, "invalid_address")
-    active = Counter()
+                fail(kind, ref, "scoped_address_unsupported")
+            if f"ipv{value.version}" != family:
+                fail(kind, ref, "family_mismatch")
+            elif str(value) in seen:
+                fail(kind, ref, "duplicate_address")
+            seen.add(str(value))
+    active = {"ipv4": Counter(), "ipv6": Counter()}
+    primaries = Counter()
+    served = Counter()  # active IPv4 rows per subscription (queries.py:273-277)
     for ref, assignment in index["assignments"].items():
-        address = index["addresses"].get(assignment.address_ref)
-        if address is None:
-            fail("assignments", ref, "missing_address")
-        if not all((assignment.subject_ref.strip(), assignment.assignment_kind.strip(),
-                    assignment.source_ref.strip(), assignment.assigned_at.strip())):
-            fail("assignments", ref, "missing_ownership_or_provenance")
-        instants = {}
-        for name in ("assigned_at", "valid_until", "released_at"):
-            value = getattr(assignment, name)
-            if name == "assigned_at" or value is not None:
-                instants[name] = _instant(value)
-                if instants[name] is None:
-                    fail("assignments", ref, "invalid_timestamp", name)
-        start = instants.get("assigned_at")
-        # A past valid_until is legal in Starter (service.py:419); only
-        # release before assignment is an ordering fault.
-        if start is not None and instants.get("released_at") is not None \
-                and instants["released_at"] < start:
-            fail("assignments", ref, "timestamp_order", "released_at")
-        if assignment.state not in {"active", "released"}:
-            fail("assignments", ref, "invalid_state")
-        elif assignment.state == "active":
-            active[assignment.address_ref] += 1
-            if assignment.released_at is not None:
-                fail("assignments", ref, "active_with_release_timestamp")
-            if address is not None and address.state != "assigned":
-                fail("assignments", ref, "address_state_mismatch")
-        elif not assignment.released_at:
-            fail("assignments", ref, "missing_release_timestamp")
-    for ref, address in index["addresses"].items():
-        if active[ref] > 1:
-            fail("addresses", ref, "duplicate_active_assignment")
-        if address.state == "assigned" and active[ref] != 1:
-            fail("addresses", ref, "assigned_without_one_active_assignment")
+        v4, v6 = assignment.ipv4_address_ref, assignment.ipv6_address_ref
+        if assignment.is_active:
+            if v4 is not None:
+                active["ipv4"][v4] += 1
+            if v6 is not None:
+                active["ipv6"][v6] += 1
+            # uq_ip_assignments_primary_ipv4_active (_PRIMARY_WHERE)
+            if v4 is not None and (assignment.subscription_ref or "").strip():
+                served[assignment.subscription_ref] += 1
+                if assignment.is_primary:
+                    primaries[assignment.subscription_ref] += 1
+    for ref, assignment in index["assignments"].items():
+        v4, v6 = assignment.ipv4_address_ref, assignment.ipv6_address_ref
+        if assignment.ip_version not in _FAMILIES:
+            fail("assignments", ref, "invalid_version")  # ck_ip_assignments_version
+        elif (v4 is None) == (v6 is None) or (v4 is None) != (assignment.ip_version == "ipv6"):
+            fail("assignments", ref, "version_address_mismatch")  # ck_ip_assignments_version_address
+        v4_row = index["ipv4_addresses"].get(v4) if v4 is not None else None
+        for address_ref, row in ((v4, v4_row), (v6, index["ipv6_addresses"].get(v6) if v6 is not None else None)):
+            if address_ref is not None and row is None:
+                fail("assignments", ref, "missing_address")
+        if assignment.released_at is not None and _instant(assignment.released_at) is None:
+            fail("assignments", ref, "invalid_timestamp", "released_at")
+        if assignment.is_active:
+            if not (assignment.subscription_ref or "").strip():
+                fail("assignments", ref, "active_unbound_assignment")  # queries.py:226-236
+            if v4_row is not None:  # audit_consistency covers IPv4 only (queries.py:238-258)
+                pool = pools.get(v4_row.pool_ref) if v4_row.pool_ref is not None else None
+                try:
+                    value = ip_address(_bare(v4_row.address))
+                except ValueError:
+                    value = None
+                if pool is None or value is None or not contains(v4_row.pool_ref, value):
+                    fail("assignments", ref, "assignment_address_unpooled")
+                if v4_row.is_reserved or v4_row.device_ref is not None:
+                    fail("assignments", ref, "assignment_on_reserved_address")
+            sub = assignment.subscription_ref
+            if v4 is not None and primaries[sub] > 1 and assignment.is_primary:
+                fail("assignments", ref, "duplicate_active_primary")
+            if v4 is not None and served[sub] > 1 and not primaries[sub]:
+                fail("assignments", ref, "primary_ambiguous")  # queries.py:273-277
+    for kind, family in (("ipv4_addresses", "ipv4"), ("ipv6_addresses", "ipv6")):
+        for ref in index[kind]:
+            if active[family][ref] > 1:
+                fail(kind, ref, "duplicate_active_assignment")  # uq_ip_assignments_*_active
     _relationships(side, extract, index, findings)
 
 
@@ -451,16 +485,22 @@ def _relationships(side, extract, index, findings):
             nas.node_ref, nas.access_server_ref, nas.capability_code, nas.source_ref
         )):
             fail("nas", ref, "missing_access_identity")
-    covered = Counter()
+    access = {}  # subscription -> distinct nas_ref (uq_netaccess_projection_subject)
     relationships = set()
     for ref, link in index["service_links"].items():
         assignment = index["assignments"].get(link.assignment_ref)
-        address = index["addresses"].get(assignment.address_ref) if assignment else None
+        address = None
+        if assignment is not None:
+            address = (index["ipv4_addresses"].get(assignment.ipv4_address_ref)
+                       or index["ipv6_addresses"].get(assignment.ipv6_address_ref))
         nas = index["nas"].get(link.nas_ref)
         if assignment is None:
             fail("service_links", ref, "missing_assignment")
-        elif assignment.subject_ref != link.subject_ref:
-            fail("service_links", ref, "subject_mismatch")
+        else:
+            if assignment.subscription_ref != link.subscription_ref:
+                fail("service_links", ref, "subscription_mismatch")
+            if assignment.is_active:  # a released row's old NAS is history, not coverage
+                access.setdefault(assignment.subscription_ref, set()).add(link.nas_ref)
         if not link.subscriber_ref.strip():
             fail("service_links", ref, "missing_subscriber")
         if address is None or address.pool_ref != link.pool_ref:
@@ -473,12 +513,15 @@ def _relationships(side, extract, index, findings):
         if identity in relationships:
             fail("service_links", ref, "duplicate_relationship")
         relationships.add(identity)
-        covered[link.assignment_ref] += 1
-    for ref, assignment in index["assignments"].items():
-        if assignment.state == "active" and ref not in covered:
-            fail("assignments", ref, "missing_access_relationship")
-        elif assignment.state == "active" and covered[ref] > 1:
-            fail("assignments", ref, "multiple_access_relationships")
+    # Coverage is per active subscription, not per assignment: secondaries and
+    # IPv6 rows of one service share its single access projection.
+    subscriptions = {a.subscription_ref for a in index["assignments"].values()
+                     if a.is_active and (a.subscription_ref or "").strip()}
+    for sub in sorted(subscriptions):
+        if sub not in access:
+            fail("subscriptions", sub, "missing_access_relationship")
+        elif len(access[sub]) > 1:
+            fail("subscriptions", sub, "multiple_access_relationships")
 
 
 def _retirement(evidence, as_of, maximum_age, findings):
