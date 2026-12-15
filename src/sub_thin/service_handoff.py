@@ -96,9 +96,13 @@ class ServiceView:
     delivery_plan: Evidence
     activation_task: Evidence
     field_work: Evidence
-    # None = no access allocation has been requested yet (the handoff then
-    # requests one). A present PENDING item means the owner already holds the
-    # request: wait, never re-request. SUCCEEDED is never re-requested.
+    # Derived by the adapter PURELY from the IPAM assignment row for
+    # (tenant, subscription_id, family): an active row = SUCCEEDED, no row =
+    # None (the handoff then requests one). Never derive it from a ledger row
+    # or an outbox entry: a lost ack would then read PENDING forever. IPAM has
+    # no pending/retryable state and AllocateAddress is synchronous, so
+    # PENDING/RETRYABLE here is refused (access_progress_without_owner_state).
+    # SUCCEEDED is never re-requested; FAILED goes to support.
     access_assignment: Evidence | None
     equipment: Evidence
     coverage: Coverage | None
@@ -126,11 +130,16 @@ class ServiceView:
     # never from a request field; any None refuses (fail closed) when an
     # allocation is needed.
     #   subscription_id: the released Subscriptions order/subscription link.
-    #     NEXT MISSING LINK: nothing in Sub Thin or in this view supplies it
-    #     today, and Subscriptions creates the subscription only after
-    #     activation (establish_subscription), later than this step. An
-    #     adapter must provide an order-time subscription id, or the sequence
-    #     must change; that is an owner decision.
+    #     NEXT MISSING LINK: nothing supplies it today, and Subscriptions
+    #     creates the subscription only after activation, later than this
+    #     step. The id must come from an owner, not be minted by an adapter.
+    #     Recommended option (d): Sub mints a product-owned service-instance
+    #     id once at order open (stored in Service Orders service_reference,
+    #     linked at establish_subscription via product_link_ref; migrated
+    #     services reuse their legacy subscription id). PENDING MICHAEL'S
+    #     DECISION; until then subscription_unknown fails closed. Pool-set
+    #     divergence across orders on the same service id (e.g. a site move)
+    #     also depends on that decision.
     #   subscriber_id: the subscriber of that subscription.
     #   nas_reference: the NAS serving the service, from the network_access
     #     owner record (never a label or location name).
@@ -152,7 +161,10 @@ class HandoffOutcome:
 @dataclass(frozen=True)
 class AccessRequest:
     """Input of IPAM AllocateAddress(pool_ids, subscription_id, subscriber_id,
-    family, ...) as issued by a future adapter. IPAM is idempotent per
+    family, mark_primary, ...) as issued by a future adapter. Not in the
+    fingerprint and fixed by the adapter: mark_primary=True for ipv4 (False
+    for ipv6); cooldown and occupied come from IPAM configuration/queries, not
+    from the handoff. IPAM is idempotent per
     (tenant, subscription_id, family) but has no content fingerprint (C-2), so
     Sub fingerprints the content itself. pool_ids must be the deterministic
     set (C-1), sorted by id."""
@@ -195,6 +207,16 @@ class AccessPoolRefused(ValueError):
         self.evidence_reference = evidence_reference
 
 
+class AccessAllocationRefused(Exception):
+    """Raised by the access port ONLY when IPAM refused and rolled back (e.g.
+    pool_exhausted, pool_not_allocatable): nothing was allocated. The handoff
+    abandons the ledger record and opens one retryable support item."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
 class AccessPoolSelector(Protocol):
     """Owned by the network side (projects-ff). Read only. Same input gives
     the same pool set. Open: multi-NAS/site services (refused upstream) and
@@ -211,13 +233,30 @@ class AccessRecord:
 
 
 class AccessLedger(Protocol):
-    """Sub's own durable dedupe record per access key (C-2). Adapter backs it
-    with the existing handoff idempotency storage, under the tenant.
+    """Sub's own durable content record per access key (C-2); the key is
+    identity.key(f"access:{family}"). Adapter backs it with the existing
+    handoff idempotency storage, under the tenant.
     begin() atomically inserts (key, fingerprint) if absent and returns the
-    stored record either way; complete() stores the owner result once."""
+    stored record either way. complete() stores the owner result (repeating
+    the same result is allowed). abandon(key, fingerprint) is a compare-and-set
+    that deletes the record only while its fingerprint matches AND result is
+    None.
+
+    REQUIRED: begin, the owner call and complete/abandon are serialised per
+    key, so an abandon can never race an in-flight call with a disjoint pool
+    set. Either (1) begin takes a per-key lock/lease held until complete or
+    abandon, or (2) when IPAM and the ledger share one database, all three
+    run in ONE transaction under a per-key row lock (preferred: no
+    begun-but-not-completed state exists).
+
+    The stored result is NOT a source of truth for "allocated": while the view
+    shows no access assignment the handoff re-issues the request (IPAM is
+    idempotent per (tenant, subscription_id, family) and reactivates the
+    service's own released address)."""
 
     def begin(self, key: str, fingerprint: str) -> AccessRecord: ...
     def complete(self, key: str, result: str) -> None: ...
+    def abandon(self, key: str, fingerprint: str) -> None: ...
 
 
 class HandoffOwners(Protocol):
@@ -244,8 +283,15 @@ class HandoffOwners(Protocol):
 
     def snapshot(self, identity: ServiceIdentity) -> ServiceView: ...
     # Maps to IPAM AllocateAddress (never AssignAddress) in a future adapter;
-    # key is identity.key("access"). Returns the assignment reference.
-    def request_access_assignment(self, key: str, request: AccessRequest) -> str: ...
+    # key is identity.key(f"access:{family}"). Synchronous and in-process (the
+    # exception to the outbox rule): it returns the assignment reference or
+    # raises AccessAllocationRefused when IPAM refused and rolled back. Like
+    # every command the adapter MUST recheck `view` (order revision and
+    # IN_DELIVERY) in the same transaction and refuse if it changed, so a
+    # cancelled order never gets an address. IPAM dedupes on (tenant,
+    # subscription_id, family), not on this key.
+    def request_access_assignment(self, view: ServiceView, *, key: str,
+                                  request: AccessRequest) -> str: ...
     def request_readiness(self, view: ServiceView, *, key: str) -> str: ...
     def request_provisioning(self, view: ServiceView, *, key: str) -> str: ...
     def confirm_activation(self, view: ServiceView, *, key: str) -> str: ...
@@ -315,6 +361,9 @@ class ServiceHandoff:
                 if view.order_status != "IN_DELIVERY":
                     raise HandoffRefused("activated_without_access_assignment")
                 return self._request_access(view)
+            if (names[index] == "access_assignment"
+                    and item.progress in (Progress.PENDING, Progress.RETRYABLE)):
+                raise HandoffRefused("access_progress_without_owner_state")
             outcome = self._check(view, item, "delivery",
                                   allow_not_applicable=names[index] in _NA_ALLOWED)
             if outcome is not None:
@@ -407,6 +456,7 @@ class ServiceHandoff:
             raise HandoffRefused("access_family_unknown")
         if self.access_pools is None or self.access_ledger is None:
             raise HandoffRefused("access_ports_unconfigured")
+        site = f"{view.nas_reference}:{view.access_family}"
         try:
             pools = self.access_pools.select_access_pools(
                 tenant_id=identity.tenant_id, nas_ref=view.nas_reference,
@@ -414,26 +464,32 @@ class ServiceHandoff:
         except AccessPoolRefused as refusal:
             reason = ("no_access_pool_for_site" if refusal.code == "access.no_customer_pool"
                       else refusal.code)
-            return self._support(view, reason,
-                                 refusal.evidence_reference or view.nas_reference, False)
+            # Incident keyed by NAS and family, not by selector evidence text.
+            return self._support(view, reason, site, False)
         if pools.family != view.access_family:
             raise HandoffRefused("access_pools_wrong_family")
         pool_ids = tuple(sorted(set(pools.pool_ids), key=str))
         if not pool_ids:
             # One support item, no cross-site fallback.
-            return self._support(view, "no_access_pool_for_site",
-                                 pools.evidence_ref or view.nas_reference, False)
+            return self._support(view, "no_access_pool_for_site", site, False)
         request = AccessRequest(view.subscription_id, view.subscriber_id,
                                 view.access_family, pool_ids)
-        key = identity.key("access")
-        record = self.access_ledger.begin(key, request.fingerprint())
-        if record.fingerprint != request.fingerprint():
-            raise HandoffRefused("access_request_conflict")
-        if record.result is not None:
-            return HandoffOutcome("access_requested", record.result)
-        # A lost acknowledgement leaves result unset: the replay reaches IPAM
-        # AllocateAddress with the same key and content and gets the same row.
-        ref = self.owners.request_access_assignment(key, request)
+        fingerprint = request.fingerprint()
+        key = identity.key(f"access:{view.access_family}")
+        record = self.access_ledger.begin(key, fingerprint)
+        if record.fingerprint != fingerprint:
+            # Different content under the same key: support, no effect. Keyed
+            # by both fingerprints so one incident opens one item.
+            return self._support(view, "access_request_conflict",
+                                 f"{record.fingerprint}:{fingerprint}", False)
+        # Always (re-)issue while the view shows no assignment: a begun record
+        # without result is a lost ack or crash; IPAM returns the same row.
+        try:
+            ref = self.owners.request_access_assignment(view, key=key, request=request)
+        except AccessAllocationRefused as refusal:
+            # IPAM rolled back: free the key so changed pools can retry.
+            self.access_ledger.abandon(key, fingerprint)
+            return self._support(view, f"access_{refusal.code}", fingerprint, True)
         self.access_ledger.complete(key, ref)
         return HandoffOutcome("access_requested", ref)
 
