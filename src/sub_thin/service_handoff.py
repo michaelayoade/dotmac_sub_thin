@@ -188,6 +188,25 @@ class AccessRequest:
                  *sorted(str(pool) for pool in set(self.pool_ids)))
         return sha256("\0".join(parts).encode()).hexdigest()
 
+    def identity_digest(self) -> str:
+        """The IPAM identity: sha256(subscription_id, family). IPAM dedupes on
+        (tenant, subscription_id, family), so records with different digests
+        belong to different allocations and must never be self-healed."""
+        return sha256(f"{self.subscription_id}\0{self.family}".encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class AccessAssignment:
+    """What the access port returns: the IPAM assignment reference and the
+    subscriber_id the assignment row actually carries."""
+    reference: str
+    subscriber_id: UUID
+
+
+class AccessAssignmentMismatch(Exception):
+    """The returned assignment does not carry the requested subscriber_id
+    (IPAM overwrites it on reactivation, so this means a foreign row)."""
+
 
 @dataclass(frozen=True)
 class AccessPools:
@@ -221,7 +240,12 @@ class AccessAllocationRefused(Exception):
 
 class AccessPoolSelector(Protocol):
     """Owned by the network side (projects-ff). Read only. Same input gives
-    the same pool set. Open: multi-NAS/site services (refused upstream) and
+    the same pool set. Refusal evidence text (and AccessPools.evidence_ref) is
+    a deterministic function of (tenant, nas_ref, family, code) plus the row
+    identities (NAS attachment id, site_ref, sorted pool ids): no timestamps,
+    counters, request ids, versions or free-text errors (ff.md section 14e).
+    It is hashed into the support incident key, so the same text gives one
+    item and new text a new item. Open: multi-NAS/site services (refused upstream) and
     pool priority (until decided, id order is the contract)."""
 
     def select_access_pools(self, *, tenant_id: UUID, nas_ref: str,
@@ -231,6 +255,7 @@ class AccessPoolSelector(Protocol):
 @dataclass(frozen=True)
 class AccessRecord:
     fingerprint: str
+    identity_digest: str
     result: str | None = None
 
 
@@ -238,15 +263,29 @@ class AccessLedger(Protocol):
     """Sub's own durable content record per access key (C-2); the key is
     identity.key(f"access:{family}"). Adapter backs it with the existing
     handoff idempotency storage, under the tenant.
-    begin() atomically inserts (key, fingerprint) if absent and returns the
-    stored record either way. complete() stores the owner result (repeating
+    begin(key, fingerprint, identity_digest) atomically inserts the record if
+    absent and returns the stored record either way; it blocks (or reports
+    busy) while another call for the key is in flight and NEVER returns an
+    in-flight record. The stored identity_digest (=
+    AccessRequest.identity_digest(), sha256 of subscription_id and family) is
+    immutable for the life of the record. complete() stores the owner result (repeating
     the same result is allowed). abandon(key, fingerprint) is a compare-and-set
     on the fingerprint ONLY (no result condition): it deletes the record when
-    the stored fingerprint matches. A stored result may be stale (the address
+    the stored fingerprint matches; it is used after an IPAM refusal. A stored
+    result may be stale (the address
     can be released while the order is still IN_DELIVERY and the re-issue then
     refused), so the result must not block an abandon.
 
-    REQUIRED: begin, the owner call and complete/abandon are serialised per
+    replace(key, old_fingerprint, new_fingerprint, identity_digest) is an atomic
+    compare-and-set under the same lease or transaction: it swaps the record
+    only if the stored fingerprint is old_fingerprint AND the stored
+    identity_digest equals identity_digest, clears the result, and returns
+    True; otherwise it changes nothing and returns False. It replaces
+    abandon-then-begin in the self-heal, so no window exists where a
+    concurrent begin can interleave. The one-transaction-with-row-lock option
+    below meets this automatically.
+
+    REQUIRED: begin, the owner call and complete/abandon/replace are serialised per
     key, so an abandon can never race an in-flight call with a disjoint pool
     set. Either (1) begin takes a per-key lock/lease held until complete or
     abandon, or (2) when IPAM and the ledger share one database, all three
@@ -258,7 +297,10 @@ class AccessLedger(Protocol):
     idempotent per (tenant, subscription_id, family) and reactivates the
     service's own released address)."""
 
-    def begin(self, key: str, fingerprint: str) -> AccessRecord: ...
+    def begin(self, key: str, fingerprint: str,
+              identity_digest: str) -> AccessRecord: ...
+    def replace(self, key: str, old_fingerprint: str, new_fingerprint: str,
+                identity_digest: str) -> bool: ...
     def complete(self, key: str, result: str) -> None: ...
     def abandon(self, key: str, fingerprint: str) -> None: ...
 
@@ -288,14 +330,15 @@ class HandoffOwners(Protocol):
     def snapshot(self, identity: ServiceIdentity) -> ServiceView: ...
     # Maps to IPAM AllocateAddress (never AssignAddress) in a future adapter;
     # key is identity.key(f"access:{family}"). Synchronous and in-process (the
-    # exception to the outbox rule): it returns the assignment reference or
+    # exception to the outbox rule): it returns the AccessAssignment (reference
+    # and the subscriber_id the row carries) or
     # raises AccessAllocationRefused when IPAM refused and rolled back. Like
     # every command the adapter MUST recheck `view` (order revision and
     # IN_DELIVERY) in the same transaction and refuse if it changed, so a
     # cancelled order never gets an address. IPAM dedupes on (tenant,
     # subscription_id, family), not on this key.
     def request_access_assignment(self, view: ServiceView, *, key: str,
-                                  request: AccessRequest) -> str: ...
+                                  request: AccessRequest) -> AccessAssignment: ...
     def request_readiness(self, view: ServiceView, *, key: str) -> str: ...
     def request_provisioning(self, view: ServiceView, *, key: str) -> str: ...
     def confirm_activation(self, view: ServiceView, *, key: str) -> str: ...
@@ -497,41 +540,55 @@ class ServiceHandoff:
                                 view.access_family, pool_ids)
         fingerprint = request.fingerprint()
         key = identity.key(f"access:{view.access_family}")
-        conflict = self._resolve_access_record(view, key, fingerprint)
+        conflict = self._resolve_access_record(view, key, request)
         if conflict is not None:
             return conflict
         # Always (re-)issue while the view shows no assignment: a begun record
         # without result is a lost ack or crash; IPAM returns the same row.
         try:
-            ref = self.owners.request_access_assignment(view, key=key, request=request)
+            assignment = self.owners.request_access_assignment(
+                view, key=key, request=request)
+            if assignment.subscriber_id != request.subscriber_id:
+                raise AccessAssignmentMismatch(assignment.reference)
+        except AccessAssignmentMismatch:
+            # Do NOT abandon or complete: a foreign row holds the identity.
+            return self._support(view, "access_assignment_subscriber_mismatch",
+                                 fingerprint, False)
         except AccessAllocationRefused as refusal:
             # IPAM rolled back: free the key so changed pools can retry.
             self.access_ledger.abandon(key, fingerprint)
             return self._support(view, f"access_{refusal.code}", fingerprint, True)
-        self.access_ledger.complete(key, ref)
-        return HandoffOutcome("access_requested", ref)
+        self.access_ledger.complete(key, assignment.reference)
+        return HandoffOutcome("access_requested", assignment.reference)
 
     def _resolve_access_record(self, view: ServiceView, key: str,
-                               fingerprint: str) -> HandoffOutcome | None:
+                               request: AccessRequest) -> HandoffOutcome | None:
         """Begin the ledger record; self-heal a stale one.
 
         Precondition: the view was read after the owner commit, under the
         per-key serialisation the AccessLedger requires. Access evidence derives
-        only from the IPAM row, so with no access assignment in the view nothing
-        is allocated for this (subscription, family): a record with different
-        content is stale (pool change after a release or before the first
-        success). Abandon it, begin the new content and let the caller re-issue;
-        no support item. A different fingerprint while an assignment IS present
-        is a genuine content change of a live service: support. (The normal
-        entry only runs without an assignment; the guard is defensive.)"""
-        record = self.access_ledger.begin(key, fingerprint)
+        only from the IPAM row for (subscription_id, family), so with no access
+        assignment in the view nothing is allocated for THAT identity. A record
+        with different content AND the same identity_digest differs only in
+        pool_ids and/or subscriber_id (IPAM overwrites subscriber_id on
+        reactivation) and is stale: replace() it atomically and let the caller
+        re-issue, with no support item.
+
+        A differing identity_digest (another subscription_id) is NOT healed:
+        the view shows no row for the new subscription while the old one may
+        still hold an address, so a re-issue would allocate a second address
+        and orphan the first. It opens access_request_conflict. The same
+        applies to any difference while an assignment is present, and when the
+        replace loses to a concurrent writer. The normal entry only runs
+        without an assignment; that guard is defensive."""
+        fingerprint, digest = request.fingerprint(), request.identity_digest()
+        record = self.access_ledger.begin(key, fingerprint, digest)
         if record.fingerprint == fingerprint:
             return None
-        if view.access_assignment is None:
-            self.access_ledger.abandon(key, record.fingerprint)
-            record = self.access_ledger.begin(key, fingerprint)
-            if record.fingerprint == fingerprint:
-                return None
+        if (view.access_assignment is None and record.identity_digest == digest
+                and self.access_ledger.replace(key, record.fingerprint, fingerprint,
+                                               digest)):
+            return None
         # Keyed by both fingerprints so one incident opens one item.
         return self._support(view, "access_request_conflict",
                              f"{record.fingerprint}:{fingerprint}", False)
@@ -555,7 +612,9 @@ class ServiceHandoff:
                  retryable: bool, detail: str | None = None) -> HandoffOutcome:
         # Distinct owner evidence can represent a new incident. Re-delivery
         # of the same failure cannot open another ticket or schedule a retry.
-        incident = sha256(f"{reason}\0{evidence}".encode()).hexdigest()
+        # detail (audit evidence text) is hashed in: same text, one item; new
+        # text, a new item.
+        incident = sha256(f"{reason}\0{evidence}\0{detail or ''}".encode()).hexdigest()
         ref = self.owners.support(view, key=view.identity.key(f"support:{incident}"),
                                   reason=reason,
                                   evidence_reference=(evidence if not detail

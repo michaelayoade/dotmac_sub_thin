@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 
 from sub_thin.service_handoff import (
-    AccessAllocationRefused, AccessPoolRefused, AccessPools, AccessRecord, AccessRequest, Coverage, Evidence, HandoffRefused, Progress, ServiceHandoff,
+    AccessAllocationRefused, AccessAssignment, AccessPoolRefused, AccessPools, AccessRecord, AccessRequest, Coverage, Evidence, HandoffRefused, Progress, ServiceHandoff,
     ServiceIdentity, ServiceView,
 )
 
@@ -109,7 +109,10 @@ class Owners:
         if self.lose_ack:
             self.lose_ack = False
             raise TimeoutError("allocation committed, acknowledgement lost")
-        return self.allocations[slot]
+        return AccessAssignment(self.allocations[slot],
+                                self.returned_subscriber or request.subscriber_id)
+
+    returned_subscriber = None
 
 
 def advance(owners, identity=IDENTITY, tenant_id=IDENTITY.tenant_id, now=NOW):
@@ -487,11 +490,20 @@ class Ledger:
     def __init__(self):
         self.records = {}
 
-    def begin(self, key, fingerprint):
-        return self.records.setdefault(key, AccessRecord(fingerprint))
+    def begin(self, key, fingerprint, identity_digest):
+        return self.records.setdefault(key, AccessRecord(fingerprint, identity_digest))
 
     def complete(self, key, result):
-        self.records[key] = AccessRecord(self.records[key].fingerprint, result)
+        old = self.records[key]
+        self.records[key] = AccessRecord(old.fingerprint, old.identity_digest, result)
+
+    def replace(self, key, old_fingerprint, new_fingerprint, identity_digest):
+        record = self.records.get(key)
+        if (record and record.fingerprint == old_fingerprint
+                and record.identity_digest == identity_digest):
+            self.records[key] = AccessRecord(new_fingerprint, identity_digest)
+            return True
+        return False
 
     def abandon(self, key, fingerprint):
         record = self.records.get(key)
@@ -600,14 +612,68 @@ def test_pool_change_before_first_success_reissues_without_support():
     assert not support_items(owners)
 
 
+def test_subscription_id_change_with_no_row_opens_conflict_and_never_reissues():
+    owners, ledger = Owners(access_view()), Ledger()
+    access_advance(owners, ledger=ledger)  # old subscription now holds address-1
+    before = dict(ledger.records)
+    owners.view = access_view(subscription_id=UUID(int=77))  # view shows no row for it
+    for _ in range(2):
+        result = access_advance(owners, ledger=ledger)
+        assert (result.status, result.reason) == ("support_required", "access_request_conflict")
+    assert ledger.records == before  # not replaced
+    assert len(allocations(owners)) == 1 and len(owners.allocations) == 1  # no 2nd address
+    assert len(support_items(owners)) == 1
+
+
+def test_subscriber_id_only_change_self_heals_and_reissues():
+    owners, ledger = Owners(access_view()), Ledger()
+    access_advance(owners, ledger=ledger)
+    owners.allocations.clear()  # released; reactivation will carry the new subscriber
+    owners.view = access_view(subscriber_id=UUID(int=88))
+    result = access_advance(owners, ledger=ledger)
+    assert (result.status, result.reference) == ("access_requested", "address-1")
+    assert allocations(owners)[1][2].subscriber_id == UUID(int=88)
+    assert not support_items(owners)
+
+
+def test_replace_losing_to_a_concurrent_begin_opens_support_and_does_not_reissue():
+    class Racing(Ledger):
+        def replace(self, key, old_fingerprint, new_fingerprint, identity_digest):
+            # A concurrent writer changed the record between begin and replace.
+            old = self.records[key]
+            self.records[key] = AccessRecord("concurrent-fingerprint", old.identity_digest)
+            return super().replace(key, old_fingerprint, new_fingerprint, identity_digest)
+
+    owners, ledger = Owners(access_view()), Racing()
+    access_advance(owners, pools=Pools((POOL_A,)), ledger=ledger)
+    owners.allocations.clear()
+    result = access_advance(owners, pools=Pools((POOL_A, POOL_B)), ledger=ledger)
+    assert (result.status, result.reason) == ("support_required", "access_request_conflict")
+    assert len(allocations(owners)) == 1 and len(support_items(owners)) == 1
+
+
+def test_returned_subscriber_mismatch_opens_one_support_and_does_not_abandon():
+    owners, ledger = Owners(access_view()), Ledger()
+    owners.returned_subscriber = UUID(int=99)
+    for _ in range(2):
+        result = access_advance(owners, ledger=ledger)
+        assert (result.status, result.reason) == (
+            "support_required", "access_assignment_subscriber_mismatch")
+    record = ledger.records[ACCESS_KEY]
+    assert record.result is None  # kept, not completed, not abandoned
+    assert len(support_items(owners)) == 1 and support_items(owners)[0][2] is False
+
+
 def test_conflict_while_an_assignment_is_present_opens_one_support_item():
     owners, ledger = Owners(access_view(access_assignment=evidence("access-1"))), Ledger()
     handoff = ServiceHandoff(owners, access_pools=Pools(), access_ledger=ledger)
-    ledger.begin(ACCESS_KEY, "stored-fingerprint")
+    stored = AccessRequest(SUB_ID, SUBSCRIBER_ID, "ipv4", (POOL_A,))
+    changed = AccessRequest(SUB_ID, SUBSCRIBER_ID, "ipv4", (POOL_A, POOL_B))
+    ledger.begin(ACCESS_KEY, stored.fingerprint(), stored.identity_digest())
     for _ in range(2):
-        result = handoff._resolve_access_record(owners.view, ACCESS_KEY, "new-fingerprint")
+        result = handoff._resolve_access_record(owners.view, ACCESS_KEY, changed)
         assert (result.status, result.reason) == ("support_required", "access_request_conflict")
-    assert ledger.records[ACCESS_KEY].fingerprint == "stored-fingerprint"  # not abandoned
+    assert ledger.records[ACCESS_KEY].fingerprint == stored.fingerprint()  # untouched
     assert not allocations(owners) and len(support_items(owners)) == 1
     assert support_items(owners)[0][2] is False
 
@@ -675,8 +741,12 @@ def test_other_pool_refusals_open_one_support_item_with_that_code(code):
     assert access_advance(owners, pools=pools).reason == code
     assert access_advance(owners, pools=pools).reason == code
     assert not allocations(owners) and len(support_items(owners)) == 1
-    # Evidence text is audit payload; the incident key is NAS and family only.
     assert support_items(owners)[0][1] == "nas-1:ipv4|evidence-1"
+    # Same text: one item. Changed text: a new item, never owner_content_conflict.
+    pools.refusal = AccessPoolRefused(code, "evidence-2")
+    assert access_advance(owners, pools=pools).reason == code
+    assert [item[1] for item in support_items(owners)] == [
+        "nas-1:ipv4|evidence-1", "nas-1:ipv4|evidence-2"]
 
 
 def test_wrong_tenant_pool_refusal_is_an_integrity_refusal_not_support():
