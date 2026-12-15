@@ -14,7 +14,8 @@ Gates / pending interfaces (CRM1-DESIGN section 6):
   D3  which owner opens installation/service orders from a mapped line.
   D4  existing subscriber quote has no Lead, but Sales requires lead_id.
   K   kernel pin a107 -> a110+ (DeliveryTerminal, DeadLetterAware) and
-      a111+ (run_once_by_type); OUTBOX_RELAY_V1 binding and relay role.
+      a111+ (run_once_by_type); OUTBOX_RELAY_V1 binding and relay role;
+      IntakeHeld bounded retry then dead-letter plus alert.
 
 The harness fixtures below are placeholders describing the *shape* the real
 fixtures must take.  They skip rather than fake anything.  The scenario
@@ -185,9 +186,9 @@ def test_first_delivery_resolves_one_customer_and_traces_each_line(
 
 
 @pytest.mark.skip(
-    reason="P3+P2+D3: no catalogue_ref->offer mapping and no order owner; refusal must be proven before any success path"
+    reason="P3+P2+D3: no catalogue_ref->offer mapping and no order owner; non-inference must be proven before any success path"
 )
-def test_unmapped_installation_line_is_refused_not_inferred(
+def test_unmapped_installation_line_is_not_catalogue_not_inferred(
     accepted_quote_event, intake_transport, tenant_db, probe
 ):
     """Negative: unmapped Installation line. Falsifies: inferring a service,

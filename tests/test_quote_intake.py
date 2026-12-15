@@ -322,6 +322,7 @@ def test_unmapped_catalogue_line_holds_without_receipt_then_heals_on_redelivery(
     assert not outcome.replayed
     assert [line.disposition for line in outcome.receipt.lines] == [
         "mapped", "not_catalogue"]
+    assert len(store.rows["accounts"]) == 1 and len(store.rows["ledger"]) == 2
 
 
 def test_line_without_catalogue_ref_is_not_catalogue_and_never_looked_up(harness):
@@ -353,6 +354,7 @@ def test_customers_conflict_holds_and_leaves_no_effect(harness):
     assert store.rows == {"accounts": {}, "ledger": {}}
     store.ambiguous = False  # a person resolved the duplicate
     assert not intake.deliver(DELIVERY, ACTOR, store).replayed
+    assert len(store.rows["accounts"]) == 1 and len(store.rows["ledger"]) == 2
 
 
 def test_subject_label_is_carried_to_customers_as_display_name(harness):

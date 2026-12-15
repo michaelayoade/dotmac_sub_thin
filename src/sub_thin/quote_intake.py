@@ -23,7 +23,15 @@ class IntakeRefused(ValueError):
 
 
 class IntakeHeld(RuntimeError):
-    """Recoverable business prerequisite; never a successful intake receipt."""
+    """Recoverable business prerequisite; never a successful intake receipt.
+
+    Relay contract: a hold relies on BOUNDED relay retry with backoff, then
+    dead-letter (kernel DeliveryTerminal) and an alert. Config gaps (for
+    example an unmapped catalogue line) heal by redelivery inside that budget.
+    Holds the payload can never heal (an ambiguous party, or an empty subject
+    label on a new party) are business decisions that surface via the
+    dead-letter alert. A hold must never be retried forever or silently.
+    """
 
 
 class CustomerAmbiguous(Exception):
@@ -68,9 +76,10 @@ class VerifiedQuote:
     # parsing, decimal validation, schema and canonical digest computation.
     snapshot: bytes
     # Sales `sales_subject_label`, carried so account creation never has to
-    # invent or fetch a display name. Empty means unknown; the Customers
-    # adapter must then not create (returns None -> IntakeHeld).
-    subject_label: str = ""
+    # invent or fetch a display name. No default: a verifier that forgets it
+    # must fail to compile. Empty means unknown and blocks account CREATION
+    # only; reuse of an existing ACCOUNT_HOLDER must not depend on it.
+    subject_label: str
 
 
 @dataclass(frozen=True)
@@ -111,6 +120,9 @@ class LineDisposition:
     # carries no catalogue_ref (free text, discount); nothing to map and
     # nothing inferred. A catalogue line WITHOUT a mapping is never recorded:
     # it raises IntakeHeld so redelivery heals once configuration exists.
+    # `not_catalogue` is not a billing or fulfilment decision: the line and
+    # its amount stay in the Sales snapshot for the commercial-order owner;
+    # Sub never bills, drops or infers it.
     disposition: Literal["mapped", "not_catalogue"]
     offer_version_id: str | None = None
 
@@ -163,8 +175,9 @@ class Customers(Protocol):
 
         Reuse an existing ACCOUNT_HOLDER link. Only create with an explicit
         verified subject and configured account-number policy; unresolved
-        identity (including an empty display_name) returns None. Never merge
-        by name or activate an account.
+        identity returns None. An empty display_name blocks CREATION only
+        (returns None -> IntakeHeld); reuse of an existing ACCOUNT_HOLDER link
+        is unaffected. Never merge by name or activate an account.
 
         Mapping of released lookup outcomes: a found ACCOUNT_HOLDER link is
         reused (caller checks account status); `NotFound` is the create/None
@@ -292,6 +305,10 @@ class QuoteIntake:
         if (
             quote.subject.system != "party"
             or not quote.subject.opaque_id.strip()
+            # PENDING MICHAEL F4 RULING: a None version is accepted because
+            # released Sales allows it (version: str | None). If Michael rules
+            # that Sales must require a version for kind="party", refuse None
+            # here and drop the None-version acceptance test.
             or (quote.subject.revision is not None and not quote.subject.revision.strip())
         ):
             raise IntakeRefused("accepted_quote_subject_invalid")

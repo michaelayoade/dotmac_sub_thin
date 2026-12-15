@@ -1,4 +1,8 @@
-"""Named, visible integration gates for quote intake (not synthetic proof)."""
+"""Named, visible integration gates for quote intake (not synthetic proof).
+
+Holds (IntakeHeld) rely on bounded relay retry with backoff, then dead-letter
+and an alert; that relay behaviour is gated by kernel a110/a111, not here.
+"""
 
 import pytest
 
