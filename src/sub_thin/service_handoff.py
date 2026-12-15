@@ -97,7 +97,9 @@ class ServiceView:
     activation_task: Evidence
     field_work: Evidence
     # Derived by the adapter PURELY from the IPAM assignment row for
-    # (tenant, subscription_id, family): an active row = SUCCEEDED, no row =
+    # (tenant, subscription_id, family): an active row whose subscriber_id
+    # equals view.subscriber_id = SUCCEEDED; an active row carrying any other
+    # (or no) subscriber_id = FAILED (support, never re-requested); no row =
     # None (the handoff then requests one). Never derive it from a ledger row
     # or an outbox entry: a lost ack would then read PENDING forever. IPAM has
     # no pending/retryable state and AllocateAddress is synchronous, so
@@ -206,8 +208,12 @@ class AccessAssignment:
 
 
 class AccessAssignmentMismatch(Exception):
-    """The returned assignment does not carry the requested subscriber_id
-    (IPAM overwrites it on reactivation, so this means a foreign row)."""
+    """The returned assignment does not carry the requested subscriber_id.
+
+    IPAM returns an existing active row for (tenant, subscription_id, family)
+    without overwriting it (it overwrites only on reactivation of a released
+    row), so a mismatch means the subscription's own active row still carries
+    an older subscriber: support, never completed or abandoned."""
 
 
 @dataclass(frozen=True)
@@ -289,10 +295,14 @@ class AccessLedger(Protocol):
 
     REQUIRED: begin, the owner call and complete/abandon/replace are serialised per
     key, so an abandon can never race an in-flight call with a disjoint pool
-    set. Either (1) begin takes a per-key lock/lease held until complete or
-    abandon, or (2) when IPAM and the ledger share one database, all three
-    run in ONE transaction under a per-key row lock (preferred: no
-    begun-but-not-completed state exists).
+    set. Either (1) begin takes a per-key lock/lease that ends when the
+    advance call ends, whatever its outcome (complete, abandon, replace,
+    mismatch, revision change or exception), or expires, so a path that calls
+    neither complete nor abandon can never hold it forever; or (2) when IPAM
+    and the ledger share one database, all three run in ONE transaction under
+    a per-key row lock (preferred: no begun-but-not-completed state survives
+    a failed call, except the subscriber-mismatch path, which deliberately
+    keeps its record for support).
 
     The stored result is NOT a source of truth for "allocated": while the view
     shows no access assignment the handoff re-issues the request (IPAM is
