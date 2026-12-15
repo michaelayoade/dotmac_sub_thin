@@ -279,9 +279,14 @@ def test_reservation_fields_follow_address_state(changes, code, field):
 
 
 def test_reservation_fields_on_other_states_are_not_a_starter_rule():
-    for state in ("available", "assigned"):
-        leftover = changed("addresses", 0, state=state, reservation_ref="old")
-        assert "unexpected_reservation" not in codes(compare(leftover, source=leftover))
+    # Starter release/repair leave these fields behind (service.py:462, :517-523).
+    spare = Address("address-v4-spare", TENANT, "pool-v4", "192.0.2.11", "available",
+                    "wan", "old-reservation", "2026-12-16T00:00:00+00:00")
+    released = replace(SOURCE, addresses=SOURCE.addresses + (spare,))
+    assert compare(released, source=released).findings == ()
+    repaired = changed("addresses", 0, reservation_purpose="wan", reservation_ref="old",
+                       reserved_until="2026-12-16T00:00:00+00:00")
+    assert compare(repaired, source=repaired).findings == ()
     quarantined = changed("addresses", 1, state="quarantined", reservation_purpose=None,
                           reservation_ref=None, reserved_until=None)
     assert "missing_reservation" not in codes(compare(quarantined, source=quarantined))
