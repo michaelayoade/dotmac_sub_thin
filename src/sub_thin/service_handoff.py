@@ -57,8 +57,9 @@ class Progress(str, Enum):
     SUCCEEDED = "succeeded"
     # Owner-reported "this check does not apply" (e.g. no field work on a
     # reconnect). Maps to Starter ReadinessCheckResult.NOT_APPLICABLE, so no
-    # evidence has to be faked as SUCCEEDED. Allowed only for the five
-    # readiness kinds, never for equipment, funding, provisioning, acceptance.
+    # evidence has to be faked as SUCCEEDED. Allowed only for delivery_plan,
+    # activation_task and field_work. Never for delivery_run or the access
+    # (IP) assignment, equipment, funding, provisioning or acceptance.
     NOT_APPLICABLE = "not_applicable"
     RETRYABLE = "retryable"
     FAILED = "failed"
@@ -108,6 +109,9 @@ class ServiceView:
     subscription_reference: str | None = None
     acceptance: Evidence | None = None
     acceptance_subscription_reference: str | None = None
+    # Set by the adapter from the released latest_readiness().actor: True when
+    # the latest readiness decision was made by this handoff's own actor.
+    readiness_decided_by_handoff: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,10 +129,15 @@ class HandoffOwners(Protocol):
     recording the effect; a concurrent cancellation/revocation must refuse.
     The adapter translates request_readiness to Starter DecideReadiness with
     all five kinds: DELIVERY_RUN, DELIVERY_PLAN_BINDING, ACTIVATION_TASK,
-    FIELD_WORK, ACCESS_ASSIGNMENT, each PASSED for SUCCEEDED evidence or
-    NOT_APPLICABLE for NOT_APPLICABLE evidence. When view.readiness_status is
-    BLOCKED the request is a fresh decision superseding the blocked one (the
-    order is still IN_DELIVERY), keyed by the blocked reference. Confirmation uses ConfirmActivation only
+    FIELD_WORK, ACCESS_ASSIGNMENT, each PASSED for SUCCEEDED evidence. Only
+    DELIVERY_PLAN_BINDING, ACTIVATION_TASK and FIELD_WORK may be
+    NOT_APPLICABLE. When view.readiness_status is BLOCKED the request is a
+    fresh decision superseding the blocked one (the order is still
+    IN_DELIVERY), keyed by a hash of the blocked reference.
+
+    snapshot() must read the latest readiness decision AFTER any prior
+    command commits; a stale BLOCKED view would replay the same request
+    without end (no new effect, but no progress). Confirmation uses ConfirmActivation only
     after provisioning of that exact readiness decision has succeeded.
     Subscription creation delegates to Subscriptions after verified activation;
     it must never recreate an account or alter another service for that account.
@@ -143,6 +152,13 @@ class HandoffOwners(Protocol):
     def accept_handoff(self, view: ServiceView, *, key: str) -> str: ...
     def support(self, view: ServiceView, *, key: str, reason: str,
                 evidence_reference: str, retryable: bool) -> str: ...
+
+
+# Delivery evidence names in the order of the `delivery` tuple in advance().
+_DELIVERY_NAMES = ("delivery_run", "delivery_plan", "activation_task",
+                   "field_work", "access_assignment", "equipment")
+# Starter readiness kinds that may legitimately be NOT_APPLICABLE.
+_NA_ALLOWED = frozenset({"delivery_plan", "activation_task", "field_work"})
 
 
 def _aware(value: datetime) -> None:
@@ -185,10 +201,10 @@ class ServiceHandoff:
         coverage = view.coverage
         if coverage is not None and (coverage.identity != identity or not coverage.reference):
             raise HandoffRefused("wrong_coverage_identity")
+        names = _DELIVERY_NAMES
         for index, item in enumerate(delivery):
-            # equipment (last) is not a readiness kind: NOT_APPLICABLE is refused.
             outcome = self._check(view, item, "delivery",
-                                  allow_not_applicable=index < len(delivery) - 1)
+                                  allow_not_applicable=names[index] in _NA_ALLOWED)
             if outcome is not None:
                 return outcome
         if coverage is None:
@@ -212,14 +228,23 @@ class ServiceHandoff:
         if not view.readiness_reference:
             raise HandoffRefused("empty_readiness_reference")
         if view.readiness_status == "BLOCKED":
+            if view.order_status != "IN_DELIVERY":
+                raise HandoffRefused("blocked_readiness_requires_in_delivery")
+            if view.readiness_decided_by_handoff:
+                # Our own request came back BLOCKED although every check
+                # passed: a contract break, not a clearing blocker. Open one
+                # non-retryable support item instead of an unbounded chain.
+                return self._support(view, "readiness_blocked_despite_passing_evidence",
+                                     view.readiness_reference, False)
             # Every delivery, coverage and funding check above passed in THIS
             # snapshot, so the blocker has cleared (a persisting blocker would
             # have returned support/waiting already). Starter allows a fresh
             # decision while the order is IN_DELIVERY; key it by the blocked
             # decision so it is neither the stale fixed key nor a new key per
             # call, and a later BLOCKED decision gets its own retry.
+            blocked = sha256(view.readiness_reference.encode()).hexdigest()
             ref = self.owners.request_readiness(
-                view, key=identity.key(f"readiness:{view.readiness_reference}"))
+                view, key=identity.key(f"readiness:{blocked}"))
             return HandoffOutcome("readiness_requested", ref, "readiness_blocked_cleared")
         if view.readiness_status == "FAILED":
             return self._support(view, "readiness_failed",

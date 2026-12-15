@@ -1,5 +1,6 @@
 """Synthetic coordinator checks; owner fakes are not deployment/DB proof."""
 from dataclasses import replace
+from hashlib import sha256
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -364,7 +365,8 @@ def test_blocked_readiness_is_superseded_by_a_fresh_decision_once_blocker_clears
     assert result.status == "readiness_requested"
     assert [value[0][0] for value in owners.effects.values()] == ["readiness"]
     key = next(iter(owners.effects))
-    assert key.endswith(":readiness:decision-1")
+    assert key.endswith(":readiness:" + sha256(b"decision-1").hexdigest())
+    assert len(key) < 200
     assert advance(owners).reference == result.reference  # idempotent per blocked decision
     assert len(owners.effects) == 1
     # The new decision is authorized: the journey continues.
@@ -382,9 +384,7 @@ def test_a_second_blocked_decision_gets_its_own_retry_key():
     assert len(owners.effects) == 2
 
 
-@pytest.mark.parametrize("field", [
-    "delivery_run", "delivery_plan", "activation_task", "field_work", "access_assignment",
-])
+@pytest.mark.parametrize("field", ["delivery_plan", "activation_task", "field_work"])
 def test_not_applicable_readiness_kind_is_honest_evidence_not_a_faked_success(field):
     owners = Owners(ready_view(**{field: evidence("owner-na-ref", Progress.NOT_APPLICABLE)}))
     result = advance(owners)
@@ -392,7 +392,9 @@ def test_not_applicable_readiness_kind_is_honest_evidence_not_a_faked_success(fi
     assert [value[0][0] for value in owners.effects.values()] == ["readiness"]
 
 
-@pytest.mark.parametrize("field", ["equipment", "funding", "provisioning", "acceptance"])
+@pytest.mark.parametrize("field", [
+    "delivery_run", "access_assignment", "equipment", "funding", "provisioning", "acceptance",
+])
 def test_not_applicable_is_refused_for_non_readiness_evidence(field):
     changes = {field: evidence("owner-na-ref", Progress.NOT_APPLICABLE)}
     if field == "provisioning":
@@ -407,5 +409,29 @@ def test_not_applicable_is_refused_for_non_readiness_evidence(field):
         view = ready_view(**changes)
     owners = Owners(view)
     with pytest.raises(HandoffRefused, match="not_applicable_not_allowed"):
+        advance(owners)
+    assert not owners.effects
+
+
+def test_own_blocked_readiness_despite_passing_evidence_opens_one_support_not_a_chain():
+    owners = Owners(ready_view(readiness_reference="decision-1", readiness_status="BLOCKED"))
+    assert advance(owners).status == "readiness_requested"  # foreign BLOCKED: one retry
+    owners.view = replace(owners.view, readiness_reference="decision-2",
+                          readiness_status="BLOCKED", readiness_decided_by_handoff=True)
+    result = advance(owners)
+    assert result.status == "support_required"
+    assert result.reason == "readiness_blocked_despite_passing_evidence"
+    kinds = [value[0][0] for value in owners.effects.values()]
+    assert kinds == ["readiness", "support"]
+    assert advance(owners).status == "support_required"
+    assert len(owners.effects) == 2
+    detail = list(owners.effects.values())[1][0][2]
+    assert detail[2] is False  # non-retryable
+
+
+def test_blocked_readiness_on_an_activated_order_issues_no_command():
+    owners = Owners(ready_view(order_status="ACTIVATED", readiness_reference="readiness-1",
+                              readiness_status="BLOCKED"))
+    with pytest.raises(HandoffRefused, match="blocked_readiness_requires_in_delivery"):
         advance(owners)
     assert not owners.effects
