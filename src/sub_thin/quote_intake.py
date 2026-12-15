@@ -17,7 +17,12 @@ EVENT_TYPE = "sales.accepted-quote.v1"
 INTAKE_SCOPE = "sub_thin.sales.accepted-quote-intake.v1"
 IDENTITY_SCOPE = "sub_thin.sales.accepted-quote-identity.v1"
 # Intake never activates an account; it passes this to Customers every time.
-INTAKE_ACCOUNT_STATUS = "PROSPECT"
+INTAKE_ACCOUNT_STATUS: Literal["PROSPECT"] = "PROSPECT"
+# Sub-owned audit action. Not Customers vocabulary. It must be declared in a
+# Sub module manifest `audit_actions` before a concrete adapter can write it
+# (kernel raises UndeclaredAuditActionError otherwise); see the cutover note.
+AUDIT_ACTION_CUSTOMER_REOPENED = "sub.intake.customer_reopened"
+AUDIT_ENTITY_TYPE = "customer_account"
 
 
 class IntakeRefused(ValueError):
@@ -30,9 +35,10 @@ class IntakeHeld(RuntimeError):
     Relay contract: a hold relies on BOUNDED relay retry with backoff, then
     dead-letter (kernel DeliveryTerminal) and an alert. Config gaps (for
     example an unmapped catalogue line) heal by redelivery inside that budget.
-    Holds the payload can never heal (an ambiguous party, or an empty subject
-    label on a new party) are business decisions that surface via the
-    dead-letter alert. A hold must never be retried forever or silently.
+    Holds the payload can never heal (an ambiguous party, an empty subject
+    label on a new party, a field that is too long, a suspended account, or an
+    account number collision until the series advances) are business decisions
+    that surface via the dead-letter alert. A hold must never be retried forever or silently.
     """
 
 
@@ -46,6 +52,13 @@ class IntakeConfigurationError(RuntimeError):
     """
 
 
+class CustomerConflict(Exception):
+    """Plain Customers `Conflict` or `NotFound` (for example the reopen race).
+
+    Redelivery re-reads under the holder lock, so intake holds.
+    """
+
+
 class CustomerAmbiguous(Exception):
     """Customers `PartyHolderAmbiguous`: several accounts hold one party.
 
@@ -54,21 +67,23 @@ class CustomerAmbiguous(Exception):
     """
 
 
-class AccountNumberTaken(Exception):
-    """Customers `AccountNumberTaken`: the allocated number collided.
+class CustomerAccountNumberTaken(Exception):
+    """Customers `AccountNumberTaken` or numbering `NumberCollision`.
 
-    Redelivery calls the account-number callable again, so a hold heals.
+    The allocator is kernel-idempotent and rolls back with the hold, so
+    redelivery can receive the SAME number again. This hold heals only after
+    the number series has been advanced; otherwise it dead-letters.
     """
 
 
-class FieldTooLong(Exception):
+class CustomerFieldTooLong(Exception):
     """Customers `FieldTooLong`: a value exceeds the stored width.
 
     Never truncated: intake holds visibly so a person decides.
     """
 
 
-class HolderIsolationRequired(Exception):
+class CustomerHolderIsolationRequired(Exception):
     """Customers `HolderIsolationRequired` (a CustomerError, not a Conflict).
 
     Intake converts it to IntakeConfigurationError; it is never a hold.
@@ -143,9 +158,9 @@ class CustomerResolution:
     account_id: str
     disposition: Literal["created", "reused", "reopened"]
     # Customers account status after the call, as an upper-case name
-    # ("PROSPECT", "ACTIVE", "SUSPENDED", "CLOSED"). Intake never changes it
-    # except through the Customers reopen performed inside ensure.
-    status: str = "PROSPECT"
+    # ("PROSPECT", "ACTIVE", "SUSPENDED", "CLOSED"). REQUIRED, no default: an
+    # adapter that forgets it must fail to construct, never look like PROSPECT.
+    status: Literal["PROSPECT", "ACTIVE", "SUSPENDED", "CLOSED"]
 
 
 @dataclass(frozen=True)
@@ -155,7 +170,8 @@ class AuditEvent:
     tenant_id: str
     actor_id: str
     action: str
-    account_id: str
+    entity_type: str
+    entity_id: str
     quote_id: str
     source_event_id: str
     detail: str
@@ -223,7 +239,7 @@ class Customers(Protocol):
         subject: Subject,
         display_name: str,
         account_number: Callable[[], str],
-        status: str,
+        status: Literal["PROSPECT"],
     ) -> CustomerResolution | None:
         """Mirror Customers `ensure_party_account_holder` under its lock.
 
@@ -234,13 +250,30 @@ class Customers(Protocol):
         "reopened"; otherwise "reused". `status` is the account's status after
         the call. A SUSPENDED holder is returned unchanged.
 
-        Typed Customers errors must be raised as the Sub-side exceptions in
-        this module, never leaked: PartyHolderAmbiguous -> CustomerAmbiguous;
-        AccountNumberTaken -> AccountNumberTaken; FieldTooLong -> FieldTooLong;
-        HolderIsolationRequired -> HolderIsolationRequired. Catch the specific
-        subclasses before any broad `Conflict`. An empty display_name blocks
-        CREATION only (return None -> IntakeHeld); reuse and reopen of an
-        existing holder must not depend on it. Never merge by name.
+        Adapter error table (Starter names -> Sub behaviour). Catch in this
+        order, most specific first, and never leak a Starter type:
+          1. PartyHolderAmbiguous -> raise CustomerAmbiguous (hold).
+          2. AccountNumberTaken, numbering NumberCollision ->
+             raise CustomerAccountNumberTaken (hold).
+          3. FieldTooLong (a ValueError) -> raise CustomerFieldTooLong (hold);
+             catch it BEFORE ValueError.
+          4. HolderIsolationRequired (a CustomerError, not a Conflict) ->
+             raise CustomerHolderIsolationRequired (configuration error).
+          5. ValueError: return None only when `not display_name.strip()`
+             (blocks CREATION only; reuse and reopen never depend on the
+             label); any other ValueError (for example an empty allocator
+             value) -> IntakeConfigurationError.
+          6. Plain Conflict (the reopen race, link_party_reference) and
+             NotFound -> raise CustomerConflict (hold; redelivery re-reads).
+          7. OperationalError (lock timeout, deadlock) propagates unchanged
+             as a transient failure.
+          8. IntakeConfigurationError from the allocator propagates unwrapped.
+        Never merge by name.
+
+        NOT guaranteed on released Customers a1 or a2: party serialization.
+        No adapter may emulate ensure with lookup-then-create; two concurrent
+        first quotes would create two accounts. Only the ensure API under the
+        holder lock is acceptable.
 
         All mutations share the ledger transaction, without a commit.
         Gate customers-ensure-account-holder stays skipped until a released
@@ -281,8 +314,11 @@ class IntakeLedger(Protocol):
     def record_audit(self, event: AuditEvent) -> None:
         """Record a caller audit event in the SAME transaction as the receipt.
 
-        Sub has no audit mechanism in this tree today, so this is the port a
-        concrete adapter must bind (kernel/outbox audit). It rolls back with
+        Bind to the kernel `dotmac_kernel.audit.write_audit_event(db, ...)` on
+        the ledger session (Sub composes kernel audit, migrations/env.py), with
+        entity_type="customer_account", entity_id=event.entity_id and the
+        Sub-owned action AUDIT_ACTION_CUSTOMER_REOPENED, declared in a Sub
+        manifest `audit_actions`. No second audit trail. It rolls back with
         `atomic()`; a replay returns the stored receipt and never reaches it.
         """
         ...
@@ -324,14 +360,17 @@ class QuoteIntake:
                     self.account_numbers,
                     INTAKE_ACCOUNT_STATUS,
                 )
-            # Specific subclasses only; nothing here is a broad Conflict.
+            # Specific Sub-side classes only; the adapter owns the Starter
+            # hierarchy (see the Customers port error table).
+            except CustomerConflict as exc:
+                raise IntakeHeld("accepted_quote_customer_conflict") from exc
             except CustomerAmbiguous as exc:
                 raise IntakeHeld("accepted_quote_subject_ambiguous") from exc
-            except AccountNumberTaken as exc:
+            except CustomerAccountNumberTaken as exc:
                 raise IntakeHeld("accepted_quote_account_number_taken") from exc
-            except FieldTooLong as exc:
+            except CustomerFieldTooLong as exc:
                 raise IntakeHeld("accepted_quote_field_too_long") from exc
-            except HolderIsolationRequired as exc:
+            except CustomerHolderIsolationRequired as exc:
                 raise IntakeConfigurationError(
                     "customers_holder_isolation_required"
                 ) from exc
@@ -344,20 +383,30 @@ class QuoteIntake:
                 or customer.disposition not in {"created", "reused", "reopened"}
             ):
                 raise IntakeRefused("accepted_quote_customer_mismatch")
-            # SUSPENDED: returned unchanged by Customers and never reactivated
-            # here. Intake HOLDS (recoverable, no receipt): a person decides
-            # whether a suspended customer may order; fail-closed.
+            # PENDING MICHAEL DECISION (M4): hold vs proceed for SUSPENDED.
+            # Interim fail-closed: intake HOLDS (no receipt) and never
+            # reactivates. A suspension outlasts bounded retry, so each such
+            # quote dead-letters; proceeding and leaving the suspension check
+            # to readiness/activation is the architect's recommendation.
             if customer.status == "SUSPENDED":
                 raise IntakeHeld("accepted_quote_account_suspended")
             if customer.status not in {"PROSPECT", "ACTIVE"}:
+                raise IntakeRefused("accepted_quote_customer_mismatch")
+            # M5: intake never activates. A created or reopened account must
+            # be at the status intake passed, whatever the adapter did.
+            if (
+                customer.disposition in {"created", "reopened"}
+                and customer.status != INTAKE_ACCOUNT_STATUS
+            ):
                 raise IntakeRefused("accepted_quote_customer_mismatch")
             if customer.disposition == "reopened":
                 ledger.record_audit(
                     AuditEvent(
                         tenant_id=quote.tenant_id,
                         actor_id=actor.actor_id,
-                        action="customers.account.reopened",
-                        account_id=customer.account_id,
+                        action=AUDIT_ACTION_CUSTOMER_REOPENED,
+                        entity_type=AUDIT_ENTITY_TYPE,
+                        entity_id=customer.account_id,
                         quote_id=quote.quote_id,
                         source_event_id=quote.event_id,
                         detail=f"CLOSED->{customer.status}",

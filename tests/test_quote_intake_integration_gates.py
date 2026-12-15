@@ -2,6 +2,8 @@
 
 Holds (IntakeHeld) rely on bounded relay retry with backoff, then dead-letter
 and an alert; that relay behaviour is gated by kernel a110/a111, not here.
+IntakeConfigurationError is terminal with an alert and is redriven after the
+fix; it is never retried as a hold.
 """
 
 import pytest

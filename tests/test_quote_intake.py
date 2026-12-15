@@ -7,7 +7,7 @@ remains gated in test_accepted_quote_intake_contract.py.
 
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pytest
 
@@ -15,16 +15,20 @@ from sub_thin.quote_intake import (
     EVENT_TYPE,
     IDENTITY_SCOPE,
     INTAKE_SCOPE,
-    AccountNumberTaken,
+    AUDIT_ACTION_CUSTOMER_REOPENED,
     AuditEvent,
+    CustomerAccountNumberTaken,
     CustomerAmbiguous,
+    CustomerConflict,
+    CustomerFieldTooLong,
+    CustomerHolderIsolationRequired,
     CustomerResolution,
+    Customers,
     Delivery,
-    FieldTooLong,
-    HolderIsolationRequired,
     IntakeActor,
     IntakeConfigurationError,
     IntakeHeld,
+    IntakeLedger,
     IntakeRefused,
     LedgerConflict,
     OfferMapping,
@@ -112,7 +116,8 @@ class SyntheticStore:
         self.committed_audit = []
         self.statuses = {}
         self.committed_statuses = {}
-        self.closed_identities = set()
+        self.fail_before_store = False
+        self.force_status = None
         self.number_calls = 0
         self.raises = None
         self.status_calls = []
@@ -152,6 +157,8 @@ class SyntheticStore:
                 raise LedgerConflict()
             return replace(outcome, replayed=True)
         outcome = operation()
+        if self.fail_before_store:
+            raise RuntimeError("synthetic failure before the receipt is stored")
         self.rows["ledger"][identity] = (fingerprint, outcome)
         return outcome
 
@@ -168,8 +175,7 @@ class SyntheticStore:
         identity = (actor.tenant_id, subject.system, subject.opaque_id)
         if identity in self.rows["accounts"]:
             disposition = "reused"
-            if identity in self.closed_identities:
-                self.closed_identities.discard(identity)
+            if self.statuses.get(identity) == "CLOSED":
                 self.statuses[identity] = status
                 disposition = "reopened"
         else:
@@ -185,7 +191,7 @@ class SyntheticStore:
             subject,
             self.rows["accounts"][identity],
             disposition,
-            self.statuses.get(identity, "PROSPECT"),
+            self.force_status or self.statuses[identity],
         )
 
 
@@ -410,8 +416,6 @@ IDENTITY = (TENANT, "party", "synthetic-party-9")
 def _seed_existing(store, status):
     store.rows["accounts"][IDENTITY] = "synthetic-account-1"
     store.statuses[IDENTITY] = status
-    if status == "CLOSED":
-        store.closed_identities.add(IDENTITY)
     store.commit()
 
 
@@ -427,8 +431,9 @@ def test_intake_always_passes_prospect_and_allocator_only_on_create(harness):
     "error, expected",
     [
         (CustomerAmbiguous(), "accepted_quote_subject_ambiguous"),
-        (AccountNumberTaken(), "accepted_quote_account_number_taken"),
-        (FieldTooLong(), "accepted_quote_field_too_long"),
+        (CustomerAccountNumberTaken(), "accepted_quote_account_number_taken"),
+        (CustomerFieldTooLong(), "accepted_quote_field_too_long"),
+        (CustomerConflict(), "accepted_quote_customer_conflict"),
     ],
 )
 def test_typed_customers_errors_hold_visibly_without_effects(harness, error, expected):
@@ -444,7 +449,7 @@ def test_typed_customers_errors_hold_visibly_without_effects(harness, error, exp
 
 def test_isolation_required_is_a_configuration_error_not_a_hold_or_refusal(harness):
     intake, store, _, _, _ = harness
-    store.raises = HolderIsolationRequired()
+    store.raises = CustomerHolderIsolationRequired()
     with pytest.raises(IntakeConfigurationError, match="customers_holder_isolation_required") as caught:
         intake.deliver(DELIVERY, ACTOR, store)
     assert not isinstance(caught.value, (IntakeHeld, IntakeRefused))
@@ -473,7 +478,8 @@ def test_reopened_holder_records_disposition_and_audit_in_same_transaction(harne
         AuditEvent(
             TENANT,
             ACTOR.actor_id,
-            "customers.account.reopened",
+            AUDIT_ACTION_CUSTOMER_REOPENED,
+            "customer_account",
             "synthetic-account-1",
             QUOTE.quote_id,
             QUOTE.event_id,
@@ -550,20 +556,61 @@ def test_unexpected_returned_status_is_refused(harness):
         intake.deliver(DELIVERY, ACTOR, store)
 
 
-def test_reopen_leaves_prior_subscriptions_and_services_closed_and_untouched(harness):
+def test_reopen_has_no_subscription_or_service_surface(harness):
+    # Structural, not behavioural: intake has no port through which a prior
+    # subscription or service could be touched. Starter's own reopen tests
+    # prove old records are not resurrected.
+    assert {f.name for f in fields(QuoteIntake)} == {
+        "sales", "authorization", "mappings", "account_numbers",
+    }
+    def members(protocol):
+        return {n for n in vars(protocol) if not n.startswith("_")} | set(
+            getattr(protocol, "__annotations__", {})
+        )
+
+    assert members(Customers) == {"ensure_account_holder"}
+    assert members(IntakeLedger) == {
+        "tenant_id", "customers", "atomic", "execute_once", "record_audit",
+    }
     intake, store, _, _, _ = harness
-    # The coordinator's ports have no subscription/service/order writer, so the
-    # only way to touch them would be via the fake store. Seed closed ones.
-    store.subscriptions = {"synthetic-sub-1": "CLOSED"}
-    store.services = {"synthetic-svc-1": "CLOSED"}
     _seed_existing(store, "CLOSED")
     outcome = intake.deliver(DELIVERY, ACTOR, store)
     assert outcome.receipt.customer_disposition == "reopened"
-    assert store.subscriptions == {"synthetic-sub-1": "CLOSED"}
-    assert store.services == {"synthetic-svc-1": "CLOSED"}
-    assert set(store.rows) == {"accounts", "ledger"}
-    assert not hasattr(QuoteIntake, "subscriptions")
-    assert {field for field in outcome.receipt.__dataclass_fields__} == {
+    assert {f.name for f in fields(outcome.receipt)} == {
         "tenant_id", "quote_id", "source_event_id", "digest", "account_id",
         "customer_disposition", "lines", "snapshot",
     }
+    assert set(store.rows) == {"accounts", "ledger"}
+
+
+def test_resolution_status_is_required_no_default():
+    with pytest.raises(TypeError):
+        CustomerResolution(TENANT, SUBJECT, "synthetic-account-1", "reused")
+
+
+@pytest.mark.parametrize("disposition", ["created", "reopened"])
+def test_created_or_reopened_must_be_prospect_never_active(harness, disposition):
+    intake, store, _, _, _ = harness
+    if disposition == "reopened":
+        _seed_existing(store, "CLOSED")
+    store.force_status = "ACTIVE"  # adapter ignored the passed status
+    with pytest.raises(IntakeRefused, match="accepted_quote_customer_mismatch"):
+        intake.deliver(DELIVERY, ACTOR, store)
+    assert store.audit == []
+    assert store.rows["ledger"] == {}
+
+
+def test_failure_before_receipt_rolls_back_reopen_and_audit_then_redelivery_audits_once(harness):
+    intake, store, _, _, _ = harness
+    _seed_existing(store, "CLOSED")
+    store.fail_before_store = True
+    with pytest.raises(RuntimeError, match="before the receipt"):
+        intake.deliver(DELIVERY, ACTOR, store)
+    assert store.statuses[IDENTITY] == "CLOSED"  # reopen rolled back
+    assert store.audit == []
+    assert store.rows["ledger"] == {}
+    store.fail_before_store = False
+    outcome = intake.deliver(DELIVERY, ACTOR, store)
+    assert outcome.receipt.customer_disposition == "reopened"
+    assert len(store.audit) == 1
+    assert store.statuses[IDENTITY] == "PROSPECT"
