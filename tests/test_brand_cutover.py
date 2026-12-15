@@ -16,7 +16,7 @@ RESELLER = "11111111-1111-1111-1111-111111111111"
 
 
 def _report(rows: list[dict]):
-    return transform_brand_rows(rows, tenant_id=TENANT)
+    return transform_brand_rows(rows, tenant_id=TENANT, change_revision="r1")
 
 
 def test_clean_platform_row_loads() -> None:
@@ -29,7 +29,7 @@ def test_clean_platform_row_loads() -> None:
     assert report.reconciled
     assert len(report.loadable) == 1 and report.rejects == ()
     item = report.loadable[0]
-    assert item.profile_code == "dotmac" and item.activate is True
+    assert item.profile_code.startswith("n3-") and item.activate is True
     assert item.fields["primary_hex"] == "#112233"
     assert item.fields["accent_hex"] == "#445566"
 
@@ -88,7 +88,7 @@ def test_scope_and_duplicate_and_unknown_are_named() -> None:
     report = _report([
         {"id": "ok", "scope_type": "platform", "scope_id": None,
          "brand_name": "Same Name", "surprise_field": "x"},
-        {"id": "dup", "scope_type": "reseller", "scope_id": RESELLER,
+        {"id": "ok", "scope_type": "reseller", "scope_id": RESELLER,
          "brand_name": "Same Name"},
         {"id": "bad-scope", "scope_type": "organization", "scope_id": None,
          "brand_name": "No Scope"},
@@ -97,10 +97,62 @@ def test_scope_and_duplicate_and_unknown_are_named() -> None:
     assert len(report.loadable) == 1 and report.row_rejected == 2
     dispositions = {(r.source_id, r.disposition) for r in report.rejects}
     assert ("ok", "unknown_legacy_field") in dispositions
-    assert ("dup", "duplicate_profile_code") in dispositions
+    assert ("ok", "invalid_source_identity") in dispositions
     assert ("bad-scope", "invalid_scope") in dispositions
     totals = report.to_dict()["totals"]
     assert totals == {
         "extracted": 3, "loadable": 1, "row_rejected": 2,
         "field_rejects": 3, "reconciled": True,
     }
+
+
+def test_revision_and_source_identity_are_required() -> None:
+    for row, disposition in (
+        ({"id": "one", "scope_type": "platform"}, "missing_change_revision"),
+        ({"scope_type": "platform", "updated_at": "r1"}, "invalid_source_identity"),
+    ):
+        report = transform_brand_rows([row], tenant_id=TENANT)
+        assert report.reconciled and report.row_rejected == 1
+        assert report.loadable == ()
+        assert report.rejects[0].disposition == disposition
+
+
+def test_same_names_have_distinct_stable_source_codes() -> None:
+    rows = [{"id": source, "scope_type": "platform", "brand_name": "Same"}
+            for source in ("first", "second")]
+    report = _report(rows)
+    assert len(report.loadable) == 2
+    assert len({i.profile_code for i in report.loadable}) == 2
+    assert not report.rejects
+
+
+def test_revision_payload_and_tenant_namespace_command_keys() -> None:
+    row = {"id": "one", "scope_type": "platform", "brand_name": "Name",
+           "updated_at": "r1"}
+    first = transform_brand_rows([row], tenant_id=TENANT).loadable[0]
+    retry = transform_brand_rows([dict(reversed(list(row.items())))], tenant_id=TENANT).loadable[0]
+    changed = transform_brand_rows([{**row, "brand_name": "Renamed"}], tenant_id=TENANT).loadable[0]
+    restored = transform_brand_rows([row], tenant_id=TENANT, change_revision="r3").loadable[0]
+    other = transform_brand_rows([row], tenant_id=UUID(int=2)).loadable[0]
+    assert first == retry
+    assert first.profile_code == changed.profile_code == restored.profile_code
+    assert len({i.command_id for i in (first, changed, restored, other)}) == 4
+    assert other.profile_code != first.profile_code
+    assert first.to_dict()["change_revision"] == "r1"
+
+
+def test_imported_code_map_is_one_to_one() -> None:
+    import pytest
+
+    for codes in ({"a": "same", "b": "same"}, {"a": "INVALID"}):
+        with pytest.raises(ValueError, match="profile code map"):
+            transform_brand_rows([], tenant_id=TENANT, profile_codes=codes)
+
+
+def test_partial_imported_code_map_is_rejected() -> None:
+    report = transform_brand_rows(
+        [{"id": "unmapped", "scope_type": "platform", "updated_at": "r1"}],
+        tenant_id=TENANT, profile_codes={"other": "existing-code"},
+    )
+    assert report.row_rejected == 1 and not report.loadable
+    assert report.rejects[0].disposition == "missing_imported_code"

@@ -86,6 +86,7 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "sub_thin"
 
 ROW: dict[str, Any] = {
     "id": "p1",
+    "updated_at": "r1",
     "scope_type": "platform",
     "scope_id": None,
     "brand_name": "Alpha Net",
@@ -257,17 +258,17 @@ def test_rt2_existing_fields_resolve_with_source_and_draft_is_invisible(
 def test_rt3a_same_command_id_with_changed_content_replays_at_a1(
     db: Session,
 ) -> None:
-    """Falsifies: the N4 claim that re-load on change is idempotent.
+    """Characterise the pinned a1 hazard when a caller manually reuses a key.
 
-    a1 characterisation: the loader command id is content-blind and a1
-    stores no fingerprint, so the same id with a changed `support_email`
-    replays silently and the OLD value stays. Must flip on the a2 repin,
-    where the reuse raises `IdempotencyConflict`.
+    a1 still stores no fingerprint. Deliberately reusing an old command
+    id with changed content replays silently. The revised loader avoids
+    these keys, but a successor repin must revisit this module hazard.
     """
     first = transform_brand_rows([ROW], tenant_id=T_A)
     changed = transform_brand_rows(
         [{**ROW, "support_email": "care@alpha.example"}], tenant_id=T_A
     )
+    changed = _keyed(changed, first.loadable[0].command_id)
     assert first.loadable[0].command_id == changed.loadable[0].command_id
 
     ids_first = apply_load_plan(db, first)
@@ -281,7 +282,7 @@ def test_rt3b_fresh_command_id_updates_the_value(db: Session) -> None:
     """Falsifies: the claim that a changed brand can be loaded at all.
 
     A fresh command id updates the value in place and bumps
-    `record_version`, so the content-derived id fix (RT-3c) is viable.
+    `record_version`, establishing the update primitive for RT-3c.
     """
     item = transform_brand_rows([ROW], tenant_id=T_A).loadable[0]
     profile_id = _load_tenant(
@@ -304,24 +305,15 @@ def test_rt3b_fresh_command_id_updates_the_value(db: Session) -> None:
     assert db.get(BrandProfile, profile_id).record_version == before + 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "F-1 (HIGH): loader command ids are content-blind (n3-brand-{source_id}) "
-        "and profile_code is a slug of brand_name, so a changed row replays and "
-        "a renamed brand leaves a second ACTIVE profile (47fe3c75). Remove the "
-        "xfail when the fix lands."
-    ),
-)
 def test_rt3c_changed_row_gets_new_command_id_and_stable_code() -> None:
     """Falsifies: nondeterministic double-active profiles after a rename.
 
     Desired contract: a changed row yields a different command id and a
-    renamed brand keeps its profile_code. Fails today, recording F-1.
+    renamed brand keeps its profile_code.
     """
     v1 = transform_brand_rows([ROW], tenant_id=T_A).loadable[0]
     v2 = transform_brand_rows(
-        [{**ROW, "brand_name": "Alpha Fibre", "support_email": "care@alpha.example"}],
+        [{**ROW, "brand_name": "Alpha Fibre", "support_email": "care@alpha.example", "updated_at": "r2"}],
         tenant_id=T_A,
     ).loadable[0]
     assert v1.command_id != v2.command_id
@@ -335,7 +327,7 @@ def test_rt3c_changed_row_gets_new_command_id_and_stable_code() -> None:
 # public "list/count profiles by status". The active count is therefore read
 # with a plain SELECT on `BrandProfile`, the same model RT-3b already reads.
 # The "re-key" below replays what an operator re-key or the completion id
-# (`...-completed-v1`) does: a fresh `command_id` on the same LoadItem.
+# completion does: a fresh `command_id` on the same LoadItem.
 
 
 def _active_count(db: Session, tenant: uuid.UUID) -> int:
@@ -383,17 +375,13 @@ def _rt3d_setup(db: Session) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
 
 
 def _rt3d_rows() -> tuple[dict[str, Any], dict[str, Any]]:
-    changed = {**ROW, "support_email": "care@alpha.example"}
-    renamed = {**changed, "brand_name": "Alpha Fibre"}
+    changed = {**ROW, "support_email": "care@alpha.example", "updated_at": "r2"}
+    renamed = {**changed, "brand_name": "Alpha Fibre", "updated_at": "r3"}
     return changed, renamed
 
 
 class BrandInvariantViolation(Exception):
-    """Raised ONLY by the intended-invariant helpers on a brand mismatch.
-
-    Deliberately not an AssertionError: a strict xfail scoped to this class
-    cannot mask a failed setup or T2 control check, which are plain asserts.
-    """
+    """A stale, mixed, missing or duplicate brand violates the acceptance contract."""
 
 
 def _assert_t2_unchanged(db: Session, control: tuple[Any, ...]) -> None:
@@ -401,75 +389,28 @@ def _assert_t2_unchanged(db: Session, control: tuple[Any, ...]) -> None:
 
 
 def test_rt3d_current_behaviour_changed_then_renamed_row(db: Session) -> None:
-    """Records F-1 as it behaves today; passes today, flips with the fix.
-
-    Step 1 (content change, same source and code, real transform): the
-    content-blind command id replays, so ONE active profile with ALL OLD
-    field values (a stale replay, not a mixed or duplicate profile).
-    Step 2 (rename, real transform): same source id, so it replays too; the
-    new profile_code is never even looked up. Still one stale active.
-    Step 2b (operator re-key + rename): the new slug misses the code lookup,
-    a second DRAFT is inserted and activated: TWO actives, and resolution
-    merges them field by field (a mixed brand). A replay of 2b is a no-op.
-    T2 is byte-identical throughout.
-    """
-    v0, control, old = _rt3d_setup(db)
-    old_rows = _rows(db, T_A)
+    """Changed and renamed revisions update one row; every retry is a no-op."""
+    v0, control, _ = _rt3d_setup(db)
+    previous_version = _version(db, T_A)
     changed_row, renamed_row = _rt3d_rows()
+    for row in (changed_row, renamed_row):
+        plan = transform_brand_rows([row], tenant_id=T_A)
+        assert plan.loadable[0].profile_code == v0.loadable[0].profile_code
+        assert plan.loadable[0].command_id != v0.loadable[0].command_id
+        apply_load_plan(db, plan)
+        assert _version(db, T_A) == previous_version + 2
+        previous_version += 2
+        _assert_one_active_with(db, dict(plan.loadable[0].fields))
+        _assert_t2_unchanged(db, control)
+        before = _rows(db, T_A)
+        apply_load_plan(db, plan)
+        assert _rows(db, T_A) == before
+        _assert_t2_unchanged(db, control)
 
-    # Step 1: changed content, same source/code.
-    step1 = transform_brand_rows([changed_row], tenant_id=T_A)
-    assert step1.loadable[0].command_id == v0.loadable[0].command_id
-    assert step1.loadable[0].profile_code == v0.loadable[0].profile_code
-    assert step1.loadable[0].fields["support_email"] == "care@alpha.example"
-    apply_load_plan(db, step1)
-    assert _active_count(db, T_A) == 1  # currently 1: replay, no new row
-    assert _rows(db, T_A) == old_rows  # record_version unchanged: not applied
-    got = _resolved(db, T_A)
-    for name, value in old.items():  # currently ALL fields are the old ones
-        assert got.get(name) == value, name
-    assert got["support_email"] == "help@alpha.example"  # stale replay
-    _assert_t2_unchanged(db, control)
-
-    # Step 2: rename, real transform (same source id).
-    step2 = transform_brand_rows([renamed_row], tenant_id=T_A)
-    assert step2.loadable[0].command_id == v0.loadable[0].command_id
-    assert step2.loadable[0].profile_code != v0.loadable[0].profile_code
-    apply_load_plan(db, step2)
-    assert _active_count(db, T_A) == 1  # currently 1: still replayed
-    assert _rows(db, T_A) == old_rows
-    assert _resolved(db, T_A)["display_name"] == old["display_name"]
-    _assert_t2_unchanged(db, control)
-
-    # Step 2b: operator re-key (fresh command id) with the rename.
-    new = step2.loadable[0].fields
-    differing = {k for k, v in new.items() if old.get(k) != v}
-    assert {"display_name", "support_email"} <= differing
-    rekeyed = _rekey(step2, "rekey1")
-    apply_load_plan(db, rekeyed)
-    assert _active_count(db, T_A) == 2  # currently 2 actives after rename
-    assert {c for c, s, _ in _rows(db, T_A) if s == "active"} == {
-        v0.loadable[0].profile_code,
-        step2.loadable[0].profile_code,
-    }
-    got = _resolved(db, T_A)
-    for name, value in new.items():
-        if name in differing:  # which brand wins is planner order: either
-            assert got.get(name) in (old.get(name), value), name
-        else:
-            assert got.get(name) == value, name
-    _assert_t2_unchanged(db, control)
-
-    # Step 3: replay of the re-keyed load changes nothing.
-    before = _rows(db, T_A)
-    apply_load_plan(db, rekeyed)
-    assert _rows(db, T_A) == before
-    assert _active_count(db, T_A) == 2
-    _assert_t2_unchanged(db, control)
 
 
 def _assert_one_active_with(db: Session, new: dict[str, Any]) -> None:
-    """The INTENDED invariant; the only place the xfail may be raised."""
+    """Require one active row and every expected resolved field."""
     if _active_count(db, T_A) != 1:
         raise BrandInvariantViolation("duplicate active profiles")
     got = _resolved(db, T_A)
@@ -478,15 +419,6 @@ def _assert_one_active_with(db: Session, new: dict[str, Any]) -> None:
             raise BrandInvariantViolation(f"{name}: stale or mixed")
 
 
-_F1 = (
-    "F-1 (HIGH): loader command ids are content-blind (n3-brand-{source_id}) "
-    "and profile_code follows brand_name; a changed row replays stale and a "
-    "renamed re-keyed row leaves two ACTIVE profiles (a107 models.py:232-242 "
-    "claims one per scope but does not enforce it). Remove when fixed."
-)
-
-
-@pytest.mark.xfail(strict=True, raises=BrandInvariantViolation, reason=_F1)
 def test_rt3d_reload_of_changed_and_renamed_row_leaves_one_active_profile(
     db: Session,
 ) -> None:
@@ -495,8 +427,7 @@ def test_rt3d_reload_of_changed_and_renamed_row_leaves_one_active_profile(
 
     Intended: after the change and after the rename, exactly one active
     profile whose resolved fields all equal the new content; T2 untouched.
-    Only `_assert_one_active_with` may fail; the load and control checks run
-    outside it, so any other error is a real failure.
+    Loads, setup and control checks remain unconditional assertions.
     """
     _, control, _ = _rt3d_setup(db)
     changed_row, renamed_row = _rt3d_rows()
@@ -512,13 +443,11 @@ def test_rt3d_reload_of_changed_and_renamed_row_leaves_one_active_profile(
     _assert_one_active_with(db, dict(renamed.loadable[0].fields))
 
 
-@pytest.mark.xfail(strict=True, raises=BrandInvariantViolation, reason=_F1)
 def test_rt3d_rekeyed_rename_leaves_one_active_profile(db: Session) -> None:
     """Falsifies: a second ACTIVE profile after a re-keyed rename.
 
-    Isolates the double-active defect from the stale-replay one: with a
-    fresh command id the rename is written, and the old profile stays
-    active (no retire command at a1).
+    A fresh command id still targets the same stable profile code; no
+    retirement command is needed for a rename.
     """
     _, control, _ = _rt3d_setup(db)
     _, renamed_row = _rt3d_rows()
@@ -530,14 +459,9 @@ def test_rt3d_rekeyed_rename_leaves_one_active_profile(db: Session) -> None:
 
 # --- RT-3e: A -> B -> A on the same source and tenant (finding F-1) ---------
 #
-# Durable change revision: NONE reachable. The legacy row carries
-# `created_at`/`updated_at` (listed in `_KNOWN`) but the transform discards
-# them, and `LoadItem` has no revision/version/updated_at field; the loader
-# input is therefore only {source_id, content}. Nothing durable orders
-# "A (first)" before "A (restored)". The contrast key below uses a revision
-# that the TEST supplies (a counter); the source does not provide one today.
-# Not assumed to work: rename, retire, clearing a field (no public support
-# at a1). A, B differ only in values of fields that are set on both sides.
+# Durable change revision comes from the source updated_at or the explicit
+# snapshot revision. Restoring old values is a NEW source event (r3), not a
+# replay of the original A snapshot (r1). Clearing and retiring stay gated.
 #
 # Record versions at a1: insert = 1, each changed upsert +1, each fresh
 # activation +1, so a fully applied load step moves a profile by +2.
@@ -545,7 +469,7 @@ def test_rt3d_rekeyed_rename_leaves_one_active_profile(db: Session) -> None:
 
 def _rt3e_rows() -> tuple[dict[str, Any], dict[str, Any]]:
     a = {**ROW}
-    b = {**ROW, "support_email": "care@alpha.example", "app_url": "https://b.example"}
+    b = {**ROW, "support_email": "care@alpha.example", "app_url": "https://b.example", "updated_at": "r2"}
     return a, b
 
 
@@ -570,7 +494,7 @@ def _rt3e_control(db: Session) -> tuple[Any, ...]:
 
 
 def _assert_aba_restored(db: Session, expected: dict[str, Any], floor: int) -> None:
-    """The INTENDED invariant for RT-3e; the only place its xfail may fire."""
+    """Require restored fields, one active row and version progression."""
     if _active_count(db, T_A) != 1:
         raise BrandInvariantViolation("duplicate or missing active profile")
     got = _resolved(db, T_A)
@@ -582,34 +506,23 @@ def _assert_aba_restored(db: Session, expected: dict[str, Any], floor: int) -> N
 
 
 def test_rt3e_current_behaviour_aba_through_the_real_loader(db: Session) -> None:
-    """Records A -> B -> A through the real transform as it behaves today.
-
-    The command id is `n3-brand-{source_id}` for A, B and A, so B and the
-    restored A both replay: every step leaves A, active count 1, and
-    record_version never moves (silent drop of B, not a false restore).
-    """
+    """A(r1), B(r2), restored A(r3), then identical retry progresses 2/4/6/6."""
     row_a, row_b = _rt3e_rows()
     control = _rt3e_control(db)
-    a1 = transform_brand_rows([row_a], tenant_id=T_A)
-    b = transform_brand_rows([row_b], tenant_id=T_A)
-    a2 = transform_brand_rows([row_a], tenant_id=T_A)
-    assert a1.loadable[0].command_id == b.loadable[0].command_id
-    assert a1.loadable[0].command_id == a2.loadable[0].command_id
-    expect_a = dict(a1.loadable[0].fields)
-
-    apply_load_plan(db, a1)
-    v_a = _version(db, T_A)
-    assert v_a == 2  # insert + activate
-    assert _active_count(db, T_A) == 1
-    assert _resolved(db, T_A) == expect_a
-    _assert_t2_unchanged(db, control)
-
-    for step in (b, a2, a2):  # B, A again, identical retry of final A
-        apply_load_plan(db, step)
-        assert _version(db, T_A) == v_a  # no progression: all replayed
+    plans = [transform_brand_rows([row], tenant_id=T_A) for row in (
+        row_a, row_b, {**row_a, "updated_at": "r3"}
+    )]
+    assert len({p.loadable[0].command_id for p in plans}) == 3
+    for plan, version in zip(plans, (2, 4, 6), strict=True):
+        apply_load_plan(db, plan)
+        assert _version(db, T_A) == version
         assert _active_count(db, T_A) == 1
-        assert _resolved(db, T_A) == expect_a  # B never landed
+        assert _resolved(db, T_A) == dict(plan.loadable[0].fields)
         _assert_t2_unchanged(db, control)
+    before = _rows(db, T_A)
+    apply_load_plan(db, plans[-1])
+    assert _rows(db, T_A) == before
+    _assert_t2_unchanged(db, control)
 
 
 def test_rt3e_hazard_content_only_key_falsely_replays_first_a(db: Session) -> None:
@@ -652,8 +565,8 @@ def test_rt3e_hazard_content_only_key_falsely_replays_first_a(db: Session) -> No
 def test_rt3e_contrast_revision_key_restores_a(db: Session) -> None:
     """Contrast: a key carrying a durable change revision restores A.
 
-    The revision here is a test-supplied counter (the source has none, see
-    the block comment). Key = source id + revision; A(r1), B(r2), A(r3).
+    This contrast supplies the command keys directly. The real loader
+    revision path is tested separately. A(r1), B(r2), A(r3).
     The identical retry of r3 is a replay and changes nothing.
     """
     row_a, row_b = _rt3e_rows()
@@ -683,19 +596,10 @@ def test_rt3e_contrast_revision_key_restores_a(db: Session) -> None:
     _assert_t2_unchanged(db, control)
 
 
-_F1E = (
-    "F-1 (HIGH): the real loader id is content-blind and the loader input has "
-    "no durable change revision, so A -> B -> A through apply_load_plan never "
-    "applies B or the restored A. Remove when a revision-aware id lands."
-)
-
-
-@pytest.mark.xfail(strict=True, raises=BrandInvariantViolation, reason=_F1E)
 def test_rt3e_intended_aba_restores_a_through_the_real_loader(db: Session) -> None:
     """Intended: after B the brand is B, after the second A it is A again
     with record_version progressing, and the identical final retry is a
-    no-op. Only `_assert_aba_restored` may fail; loads and the T2 control
-    are plain asserts outside it, so any other error is a real failure.
+    no-op. Loads and the T2 control are also checked unconditionally.
     """
     row_a, row_b = _rt3e_rows()
     control = _rt3e_control(db)
@@ -712,11 +616,12 @@ def test_rt3e_intended_aba_restores_a_through_the_real_loader(db: Session) -> No
     apply_load_plan(db, plan_b)
     _assert_t2_unchanged(db, control)
     _assert_aba_restored(db, expect_b, 4)
-    apply_load_plan(db, plan_a)
+    restored_a = transform_brand_rows([{**row_a, "updated_at": "r3"}], tenant_id=T_A)
+    apply_load_plan(db, restored_a)
     _assert_t2_unchanged(db, control)
     _assert_aba_restored(db, expect_a, 6)
     before = _rows(db, T_A)
-    apply_load_plan(db, plan_a)  # identical final retry
+    apply_load_plan(db, restored_a)  # identical final retry
     assert _rows(db, T_A) == before
     _assert_t2_unchanged(db, control)
 
@@ -946,3 +851,51 @@ def test_rt10_single_brand_writer_and_no_kernel_brand_editor() -> None:
         assert not editor.search(text), path
     assert writers == {allowed}
     assert assembly.branding is None
+
+
+def test_rt3f_imported_code_and_old_a1_ledger_key_remain_compatible(db: Session) -> None:
+    """A seeded a1 slug/key is updated in place, never re-used or duplicated."""
+    original = transform_brand_rows([ROW], tenant_id=T_A)
+    legacy_item = dataclasses.replace(original.loadable[0], profile_code="alpha-net",
+                                      command_id="n3-brand-p1")
+    legacy = dataclasses.replace(original, loadable=(legacy_item,))
+    ids = apply_load_plan(db, legacy)
+    renamed = transform_brand_rows(
+        [{**ROW, "brand_name": "Alpha Fibre", "updated_at": "r2"}],
+        tenant_id=T_A, profile_codes={"p1": "alpha-net"},
+    )
+    assert renamed.loadable[0].command_id != legacy_item.command_id
+    assert apply_load_plan(db, renamed) == ids
+    assert _version(db, T_A) == 4
+    _assert_one_active_with(db, dict(renamed.loadable[0].fields))
+    before = _rows(db, T_A)
+    apply_load_plan(db, renamed)
+    apply_load_plan(db, legacy)  # previously applied old snapshot is a replay
+    assert _rows(db, T_A) == before
+    _assert_one_active_with(db, dict(renamed.loadable[0].fields))
+
+
+def test_rt3g_real_loader_uses_tenant_namespaced_keys(db: Session) -> None:
+    plans = [transform_brand_rows([ROW], tenant_id=tenant) for tenant in (T_A, T_B)]
+    assert plans[0].loadable[0].command_id != plans[1].loadable[0].command_id
+    ids = [apply_load_plan(db, plan) for plan in plans]
+    assert ids[0] != ids[1]
+    changed = transform_brand_rows(
+        [{**ROW, "support_email": "changed@alpha.example", "updated_at": "r2"}],
+        tenant_id=T_A,
+    )
+    before_b = (_rows(db, T_B), _resolved(db, T_B), _active_count(db, T_B))
+    apply_load_plan(db, changed)
+    _assert_t2_unchanged(db, before_b)
+    assert _resolved(db, T_A)["support_email"] == "changed@alpha.example"
+
+
+def test_rt3h_missing_revision_refuses_entire_load_before_writes(db: Session) -> None:
+    missing = dict(ROW)
+    missing.pop("updated_at")
+    missing["id"] = "missing-revision"
+    report = transform_brand_rows([ROW, missing], tenant_id=T_A)
+    assert report.reconciled and report.row_rejected == 1
+    with pytest.raises(ValueError, match="rejected source rows"):
+        apply_load_plan(db, report)
+    assert _rows(db, T_A) == []

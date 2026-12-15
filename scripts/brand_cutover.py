@@ -10,7 +10,7 @@ never writes anywhere except the report path given.
 
 Usage:
     python scripts/brand_cutover.py EXTRACT.json --tenant-id UUID \
-        [--complete-from-resolved RESOLVED.json] [--out REPORT.json]
+        [--change-revision REVISION] [--complete-from-resolved RESOLVED.json] [--out REPORT.json]
 
 With `--complete-from-resolved`, the JSON object is one legacy
 `resolve_brand(...).to_dict()` snapshot. The output gains a dry-run
@@ -44,6 +44,7 @@ def main() -> int:
     parser.add_argument("--tenant-id", required=True)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--complete-from-resolved", type=Path)
+    parser.add_argument("--change-revision")
     parser.add_argument(
         "--print-payload", action="store_true",
         help="print the full report JSON to stdout (default: totals only)",
@@ -55,14 +56,18 @@ def main() -> int:
         print("extract must be a JSON array of rows", file=sys.stderr)
         return 2
 
-    report = transform_brand_rows(rows, tenant_id=UUID(args.tenant_id))
+    report = transform_brand_rows(
+        rows, tenant_id=UUID(args.tenant_id), change_revision=args.change_revision
+    )
     output = report.to_dict()
     if args.complete_from_resolved:
         resolved = json.loads(args.complete_from_resolved.read_text(encoding="utf-8"))
         if not isinstance(resolved, dict):
             print("resolved snapshot must be a JSON object", file=sys.stderr)
             return 2
-        plan = complete_platform_brand(report, rows, resolved)
+        plan = complete_platform_brand(
+            report, rows, resolved, change_revision=args.change_revision
+        )
         output = plan.to_dict()
         report = plan.completed_report()
     payload = json.dumps(output, indent=2, sort_keys=True)
